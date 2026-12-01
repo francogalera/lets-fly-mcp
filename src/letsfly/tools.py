@@ -16,7 +16,8 @@ INSTRUCTIONS = (
     "Use only airport codes find_airports returned or a flight tool accepted. Answer in the language of the request, "
     "cheapest option first (a nonstop or single ticket up to 10% dearer may lead, saying why), with its price, bags, "
     "route, times and link.\n"
-    "metasearch_flights is EXPENSIVE: explore with the free tools, then call it once per request on the chosen trip."
+    "metasearch_flights is EXPENSIVE: explore with the free tools, then call it once for each trip you offer, one at "
+    "a time. When its budget has a warning, ask the user before another call."
 )
 
 Airports = Annotated[str, "IATA code, or several separated by commas (EZE,AEP)"]
