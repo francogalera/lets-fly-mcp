@@ -2,7 +2,7 @@
 import re
 from typing import Annotated, Literal, NotRequired, TypedDict
 
-from letsfly import airports, links, metasearch, models, params, search
+from letsfly import airports, errors, links, metasearch, models, params, search
 from letsfly.models import ParseError, ValidationError
 from letsfly.mcp import Range, serve, tool
 from letsfly.tfs import booking_link
@@ -197,6 +197,12 @@ class MetaFlightsResult(TypedDict):
     budget: Annotated[Budget, "This IP's metasearch searches and their running streak"]
 
 
+class MetaFailure(TypedDict):
+    error: Annotated[errors.Error, "What failed after the search started"]
+    cost: Annotated[int, "1: the search was spent before it failed"]
+    budget: Annotated[Budget, "This IP's metasearch searches and their running streak"]
+
+
 class SeenPrice(TypedDict):
     date: NotRequired[Annotated[str, "Departure date, or return date with outbound, YYYY-MM-DD"]]
     month: NotRequired[Annotated[str, "Month YYYY-MM, without month"]]
@@ -368,20 +374,33 @@ def metasearch_flights(
     cabin: Literal["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] = "ECONOMY",
     currency: Literal["USD"] = "USD",
     limit: Annotated[int, Range(1, 20)] = 5,
-) -> MetaFlightsResult:
+) -> MetaFlightsResult | MetaFailure:
     """Live fares of every seller (agencies and airlines) for one trip: one way, round trip, or multi-city with
     next_legs. price: total for all adults at the cheapest seller, whose site the link books (it may show
     the price per person). bags 1 included, 0 not, null unknown; bag_fee, changes, refunds: included or
     the fee, missing when unknown. self_transfer: separate tickets. summary: lowest per airline and stops, and the
     index in flights of the cheapest nonstop, single ticket, with carry-on, with checked bag, and the fastest.
     price_reference, some economy round trips: 90-day daily average per adult. Filters apply to the whole result:
-    never search again to filter or sort. metasearch_blocked: go on with search_flights."""
+    never search again to filter or sort. metasearch_blocked: go on with search_flights. An error after a new
+    search started carries cost and budget too."""
     legs = _meta_legs(origin, destination, date, return_date, next_legs)
     codes = params.airline_codes(airlines)
     hours, back_hours = params.departure_window(departure_window), params.departure_window(return_window, "return_window")
     if back_hours and not return_date:
         raise ValidationError("The return window needs a return date", "return_window")
-    result, cost = metasearch.search(legs, adults, cabin, round_trip=bool(return_date))
+    try:
+        result, cost = metasearch.search(legs, adults, cabin, round_trip=bool(return_date))
+        out = _meta_answer(result, cost, legs, (max_stops, codes, hours, back_hours), cabin, currency, limit)
+    except Exception as e:  # noqa: BLE001 - a spent search must reach the budget whatever failed after it
+        if not metasearch.spent():
+            raise
+        return errors.result(e) | {"cost": 1, "budget": metasearch.budget()}
+    return out | {"cost": cost, "budget": metasearch.budget()}
+
+
+def _meta_answer(result, cost, legs, filters, cabin, currency, limit):
+    """The reply for one search's result, or NoFlights or FilteredOut."""
+    max_stops, codes, hours, back_hours = filters
     if not result["offers"]:
         raise search.NoFlights(f"The metasearch has no flights for {metasearch.key(legs)} ({cost} search spent)", "date",
                                "It sometimes answers empty for a few minutes: if search_flights finds flights, say "
@@ -401,7 +420,7 @@ def metasearch_flights(
         out["note"] = "Some sellers had not answered after 30 s, so a few fares may be missing"
     if cabin == "ECONOMY" and (reference := _meta_reference(result["history"])):
         out["price_reference"] = reference
-    return out | {"cost": cost, "budget": metasearch.budget()}
+    return out
 
 
 def _meta_legs(origin, destination, date, return_date, next_legs):
