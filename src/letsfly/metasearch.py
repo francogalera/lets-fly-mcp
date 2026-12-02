@@ -186,6 +186,11 @@ def _days(rows):
                   if isinstance(r, dict) and _amount(r.get("avg_price")) and r.get("created"))
 
 
+def spent():
+    """Whether this thread's last search() started a new search, until budget() reads it."""
+    return "spend" in vars(_local)
+
+
 def budget():
     """The IP's streak and block across sessions, from the proxy, with a warning when either calls for asking the user
     first; without the proxy, this session's own. Takes the reply search() kept, else asks the proxy once."""
@@ -200,6 +205,8 @@ def budget():
     else:
         now = models.now()
         used, streak, blocked = sum(1 for t in _spent if t > now - timedelta(hours=1)), _streak(now), None
+    if not blocked and _blocked[0]:  # this session's own block: a kept proxy reply predates it, and no proxy has none
+        blocked = f"{_blocked[0]:%Y-%m-%dT%H:%M:%SZ}"
     out = {"used_last_hour": used}
     if "streak_started_at" in streak:
         out["streak_started_at"] = streak["streak_started_at"]

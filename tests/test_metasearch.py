@@ -386,6 +386,35 @@ class FlightsTool(Base):
         self.assertIn("sometimes answers empty", error["hint"])
         self.assertIn("spends 1 more search", error["hint"])
 
+    def test_an_error_after_a_new_search_carries_its_cost_and_the_budget(self):
+        budget = {"used_last_hour": 1, "streak_started_at": "2026-11-10T12:00:00Z", "streak_seconds": 0,
+                  "safe_streak_seconds": 240, "shared": False}
+        out = self.run_tool(airlines=["AA"])
+        self.assertEqual((out["error"]["type"], out["cost"], out["budget"]), ("filtered_out", 1, budget))
+        self.serve(fake.Session(override={"/flights/pull/": fake.Response(status=502, text="")}))
+        out = self.run_tool(date="2027-04-15")
+        self.assertEqual((out["error"]["type"], out["cost"], out["budget"]["used_last_hour"]), ("metasearch_http", 1, 2))
+        self.serve(fake.Session(result=fake.EMPTY, versions=("final",)))
+        out = self.run_tool(date="2027-04-16")
+        self.assertEqual((out["error"]["type"], out["cost"], out["budget"]["used_last_hour"]), ("no_flights", 1, 3))
+
+    def test_a_block_after_the_spend_shows_in_the_budget_with_or_without_the_proxy(self):
+        self.serve(fake.Session(override={"/flights/pull/": fake.Response(status=429, text="")}))
+        for says in ({}, {"/budget/spend": {"used_last_hour": 3, "streak_seconds": 30, "streak_resets_in": 600}}):
+            with self.subTest(proxy=bool(says)):
+                metasearch._blocked[0], self.proxy_says = None, says
+                out = self.run_tool(adults=len(says) + 1)
+                self.assertEqual((out["error"]["type"], out["budget"]["blocked_at"]),
+                                 ("metasearch_blocked", "2026-11-10T12:00:00Z"))
+                self.assertIn("Ask the user", out["budget"]["warning"])
+
+    def test_an_error_that_spent_no_search_carries_no_budget(self):
+        self.run_tool()
+        self.assertEqual(set(self.run_tool(airlines=["AA"])), {"error"})
+        self.serve(fake.Session(override={"/flights/search": fake.Response(status=502, text="")}))
+        self.assertEqual(set(self.run_tool(date="2027-04-15")), {"error"})
+        self.assertEqual(set(self.run_tool(return_window="12-13", return_date=None)), {"error"})
+
     def test_the_90_day_history_is_economy_only(self):
         self.serve(fake.Session(graph={"statsLast90": [{"avg_price": 900, "created": "2026-09-01"}]}))
         self.assertNotIn("price_reference", self.run_tool(cabin="BUSINESS"))

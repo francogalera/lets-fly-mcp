@@ -26,7 +26,7 @@ For the itinerary, when the trip moves around or the user asks for it:
 
 Judgment, not rules: discard itineraries that glue an unknown or unlikely carrier onto a short hop, which is usually bad data, and say so. Flag self_transfer, change_of_airport, overnight layovers and fares whose bags show no carry-on.
 
-metasearch_dates is free: use it with cheapest_dates to pick months and days. metasearch_flights is EXPENSIVE: only at the end, at most once per final candidate and 3 in all; its fares join the others.
+metasearch_dates is free: use it with cheapest_dates to pick months and days. metasearch_flights is EXPENSIVE: only at the end, once for every option you list on its own dates, origin or destination, not only the first, one call at a time; its fares join the others. When its budget has a warning, ask the user before another call.
 
 price_reference belongs to one search: its numbers don't compare across routes or dates. Use it to say whether the price you picked is unusual for its own route.
 

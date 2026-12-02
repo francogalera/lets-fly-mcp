@@ -95,13 +95,16 @@ class OutputSchema(unittest.TestCase):
         session = fake_metasearch.Session(graph={"statsLast90": [{"avg_price": 900, "created": "2026-09-01"}]})
         replies = iter([None, {"used_last_hour": 12, "blocked_at": "2026-12-01T09:00:00Z"}])
         with mock.patch.object(metasearch, "_session", lambda: session), mock.patch.object(metasearch, "sleep", lambda s: None), \
-                mock.patch.object(metasearch, "_proxy", lambda method, path: next(replies)):
+                mock.patch.object(metasearch, "_proxy", lambda method, path: next(replies, None)):
             metasearch._cache.clear()
             self.fits("metasearch_flights", tools.metasearch_flights("EZE", "MAD", "2026-12-10", "2026-12-20"))
             session.result = fake_metasearch.ONE_WAY
             out = tools.metasearch_flights("AEP", "MDZ", "2026-12-10", limit=1)
             self.assertEqual({"shared", "blocked_at", "warning"} - out["budget"].keys(), set())
             self.fits("metasearch_flights", out)
+            failed = tools.metasearch_flights("AEP", "MDZ", "2026-12-11", airlines=["AA"])
+            self.assertEqual(set(failed), {"error", "cost", "budget"})
+            self.fits("metasearch_flights", failed)
             metasearch._cache.clear()
 
     def test_metasearch_dates_fit(self):
