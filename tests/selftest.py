@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from letsfly.mcp import problems  # noqa: E402  stdlib only, so it runs on the host
@@ -56,22 +57,32 @@ def fits(name, schema, res):
     check(f"MCP: {name} fits its output schema", bool(schema) and not found, "; ".join(m for _, m in found[:3]))
 
 
-def page_ok(link):
-    """A short link answers on this machine with a redirect to a Google Flights booking page."""
+def target(link):
+    """Where a short link redirects on this machine, or None when it does not."""
     found = re.fullmatch(r"http://127\.0\.0\.1:(\d+)(/[a-z2-7]{8})", link or "")
     if not found:
-        return False
+        return None
     time.sleep(0.5)  # the link is recorded from the core's stderr, which can trail its reply by a moment
     conn = http.client.HTTPConnection("127.0.0.1", int(found.group(1)), timeout=5)
     try:
         conn.request("GET", found.group(2))
         res = conn.getresponse()
-        return res.status == 302 and res.getheader("Location", "").startswith(
-            "https://www.google.com/travel/flights/booking?")
+        return res.getheader("Location") if res.status == 302 else None
     except OSError:
-        return False
+        return None
     finally:
         conn.close()
+
+
+def page_ok(link):
+    """A short link answers on this machine with a redirect to a Google Flights booking page."""
+    return (target(link) or "").startswith("https://www.google.com/travel/flights/booking?")
+
+
+def site_ok(row):
+    """A metasearch row's short link redirects to the host its site names."""
+    opens = target(row.get("link"))
+    return bool(opens and row.get("site")) and urllib.parse.urlsplit(opens).hostname.encode("idna").decode() == row["site"]
 
 
 def leftovers(pid):
@@ -171,6 +182,9 @@ def live_metasearch(mcp, schemas):
           and data.get("budget", {}).get("used_last_hour", 0) >= 1 and data["budget"].get("shared") is True,
           f"{len(rows)} options from USD {rows[0]['price']:.0f}, {rows[0]['seller']}" if rows else problem(data))
     fits("metasearch_flights", schemas.get("metasearch_flights"), res)
+    linked = [r for r in rows if r.get("link")]
+    check("MCP: metasearch links open the site they name", bool(linked) and site_ok(linked[0]),
+          f"{linked[0].get('site')} {linked[0]['link']}" if linked else "no row with a link")
     _, again = call("metasearch_flights", trip | {"max_stops": "ONE_STOP"})
     check("MCP: metasearch_flights again within 15 minutes costs nothing", again.get("cost") == 0,
           f"cost {again.get('cost')}" if "cost" in again else problem(again))

@@ -135,6 +135,14 @@ class OutputSchema(unittest.TestCase):
         rows = self.schemas["search_flights"]["anyOf"][0]["properties"]["flights"]["items"]
         self.assertEqual(mcp.problems(json.loads(json.dumps(out["codeshares"][0])), rows), [])
 
+    def test_metasearch_names_publish_their_max_length_and_a_longer_one_is_caught(self):
+        paths = dict(fields(self.schemas["metasearch_flights"]))
+        self.assertEqual((paths["flights[].seller"]["maxLength"], paths["summary.by_airline[].airline"]["maxLength"]),
+                         (60, 60))
+        out = {"flights": [{"seller": "S" * 61}]}
+        self.assertIn(("flights[0].seller", "flights[0].seller: longer than 60 characters"),
+                      mcp.problems(out, self.schemas["metasearch_flights"]["anyOf"][0]))
+
     def test_a_result_that_breaks_the_schema_is_caught(self):
         client.fetch = lambda url: page([REGIONAL])
         out = tools.search_flights("EZE", "BOS", "2026-12-10")

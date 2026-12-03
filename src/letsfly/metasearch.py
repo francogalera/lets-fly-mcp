@@ -6,8 +6,10 @@ import binascii
 import http.client
 import json
 import random
+import re
 import threading
 import time
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -25,6 +27,7 @@ PAGE_TIMEOUT = 5
 EVERY = 3  # the web polls meta every 0.5 s
 POLLS = 10  # 30 s: final came within 21 s in every search of the spike
 CACHE_FOR = timedelta(minutes=15)
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 SAFE_STREAK = 240
 RESET = 390
 ORIGIN = {"MISS", "EXPIRED", "REVALIDATED", "BYPASS", "DYNAMIC"}
@@ -46,6 +49,8 @@ sleep = time.sleep
 _local = threading.local()
 _searching = threading.Lock()
 _cache: dict = {}
+# Sellers and airlines write their own names, and the agent reads them as text and terminals print them
+NAME_MAX = 60
 _spent: list[datetime] = []
 _graphed: list[datetime] = []
 _blocked: list[datetime | None] = [None]
@@ -98,6 +103,7 @@ class Offer:
     changes: float | str | None
     refunds: float | str | None
     link: str | None
+    site: str | None  # the host the link opens, in punycode when not ASCII
 
 
 def code(text, param):
@@ -250,7 +256,7 @@ def calendar(origin, destination, month, round_trip, outbound=None):
                   f'month: "{int(number)}", triptype: "{"roundtrip" if round_trip else "oneway"}", currency: "USD"'
                   f'{extra}) {{ price calendardate isLowprice }}')
     return sorted((r["calendardate"], round(r["price"], 2), bool(r.get("isLowprice"))) for r in rows
-                  if _amount(r.get("price")) and r.get("calendardate"))
+                  if _amount(r.get("price")) and DAY.fullmatch(str(r.get("calendardate"))))
 
 
 def months(origin, destination, round_trip):
@@ -322,9 +328,10 @@ def offers(body):
             continue
         best = min(quoted, key=lambda p: p["price"]["value"])
         price, fares = best["price"]["value"], best["price"]
+        link, site = _link(best.get("base64"))
         sellers = {}
         for p in quoted:
-            name, value = p.get("providerName") or "?", round(p["price"]["value"], 2)
+            name, value = text(p.get("providerName")), round(p["price"]["value"], 2)
             if value < sellers.get(name, float("inf")):
                 sellers[name] = value
         found.append(Offer(
@@ -334,15 +341,15 @@ def offers(body):
             bag_fee=_fee(best.get("hasBaggageIncluded"), fares.get("baggageIncluded")),
             changes=_fee(best.get("hasChangesIncluded"), fares.get("changes")),
             refunds=_fee(best.get("hasRefundsIncluded"), fares.get("refunds")),
-            link=_link(best.get("base64"))))
+            link=link, site=site))
     return found
 
 
 def _direction(segment, index, best, names):
     flights = segment["flights"]
-    legs = [Leg(f["airline"], names.get(f["airline"], f["airline"]), str(f["flightNumber"]), f["departure"],
-                f["arrival"], _time(f["departureTime"]), _time(f["arrivalTime"]),
-                names.get(f["operatingAirline"], f["operatingAirline"]) if f.get("operatingAirline") else None)
+    legs = [Leg(text(f["airline"]), text(names.get(f["airline"], f["airline"])), text(f["flightNumber"]),
+                text(f["departure"]), text(f["arrival"]), _time(f["departureTime"]), _time(f["arrivalTime"]),
+                text(names.get(f["operatingAirline"], f["operatingAirline"])) if f.get("operatingAirline") else None)
             for f in flights]
     layovers = [Layover(a.destination, int((b.departs - a.arrives).total_seconds() // 60),
                         _overnight(a.arrives, b.departs), a.destination != b.origin) for a, b in zip(legs, legs[1:])]
@@ -350,8 +357,16 @@ def _direction(segment, index, best, names):
                      _all(_at(best.get("cabinBaggageIncluded"), index)), _all(_at(best.get("baggageIncluded"), index)))
 
 
-def _time(text):
-    return datetime.strptime(text[:16], "%Y-%m-%d %H:%M")
+def text(value):
+    """value as one plain line of at most NAME_MAX characters: control and format characters (ESC, CSI, bidi
+    overrides) become spaces, runs of spaces one, a longer one ends in … and an empty one is ?."""
+    raw = "" if value is None else str(value)
+    plain = " ".join("".join(" " if unicodedata.category(c) in ("Cc", "Cf") else c for c in raw).split())
+    return plain[:NAME_MAX - 1] + "…" if len(plain) > NAME_MAX else plain or "?"
+
+
+def _time(value):
+    return datetime.strptime(value[:16], "%Y-%m-%d %H:%M")
 
 
 def _all(flags):
@@ -381,18 +396,25 @@ def _amount(value):
 
 
 def _link(encoded):
-    """The seller's page: base64 with its % escaped; relative ones hang from the web. A POST redirect is no link."""
+    """The seller's page and its host, (None, None) when there is none: base64 with its % escaped; relative ones hang
+    from the web. A POST redirect is no link, nor is one whose host IDNA refuses, since it could not be shown."""
     if not encoded:
-        return None
+        return None, None
     raw = urllib.parse.unquote(encoded)
     try:
         url = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode()
     except (binascii.Error, UnicodeDecodeError):
-        return None
+        return None, None
     if url.startswith("/flights/postredir"):
-        return None
+        return None, None
     url = WEB + url if url.startswith("/") else url
-    return links.short(url) if url.startswith("https://") else None
+    if not url.startswith("https://"):
+        return None, None
+    try:
+        site = urllib.parse.urlsplit(url).hostname.encode("idna").decode()
+    except (AttributeError, UnicodeError, ValueError):
+        return None, None
+    return links.short(url), site
 
 
 def _get(path, params, headers=None, timeout=TIMEOUT):

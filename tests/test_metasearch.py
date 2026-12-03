@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import sys
+import unicodedata
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -13,6 +14,15 @@ from letsfly import __main__, metasearch, models, tools
 
 NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
 TRIP = [("EZE", "MAD", "2027-04-14"), ("MAD", "EZE", "2027-04-28")]
+
+
+def strings(x):
+    """Every string inside x, keys included."""
+    if isinstance(x, str):
+        yield x
+    elif isinstance(x, dict | list):
+        for item in (x if isinstance(x, list) else [*x, *x.values()]):
+            yield from strings(item)
 
 
 class Base(unittest.TestCase):
@@ -94,6 +104,23 @@ class Search(Base):
         self.assertEqual((glued.carry_on, glued.checked, glued.bag_fee, glued.refunds), (0, 0, 120.0, None))
         self.assertEqual(glued.link, metasearch.WEB + "/flights/getredir?u=x")
         self.assertIsNone(operated.link)
+
+    def test_each_link_names_the_site_it_opens_and_a_host_that_cannot_be_shown_is_no_link(self):
+        cases = {"https://seller.test/book": "seller.test",
+                 "https://www.despegar.com.ar@evil.test/pay": "evil.test",
+                 "https://\u0430pple.com/pay": "xn--pple-43d.com",
+                 "/flights/getredir?u=x": "www.turismocity.com.ar",
+                 "https://" + "a" * 64 + ".test/pay": None,
+                 "http://seller.test/book": None}
+        for url, site in cases.items():
+            with self.subTest(url):
+                metasearch._cache.clear()
+                self.serve(fake.Session(result=fake.body([fake.itinerary(
+                    [fake.segment([fake.flight("JA3078", "AEP", "MDZ", "2027-03-05 20:00", "2027-03-05 21:50")], 110)],
+                    [("JetSMART", 82.13)], url=url)])))
+                offer, = metasearch.search([("AEP", "MDZ", "2027-03-05")], 1, "ECONOMY")[0]["offers"]
+                self.assertEqual(offer.site, site)
+                self.assertEqual(offer.link is None, site is None)
 
     def test_each_direction_keeps_legs_layovers_and_separate_tickets(self):
         _, glued, operated = metasearch.search(TRIP, 1, "ECONOMY")[0]["offers"]
@@ -289,6 +316,11 @@ class GraphQL(Base):
         self.assertIn('triptype: "oneway"', query)
         self.assertNotIn("outbound", query)
 
+    def test_a_hostile_calendar_day_is_dropped(self):
+        self.serve(fake.Session(graph={"calendarFlightPrices": [
+            {"price": 550, "calendardate": "2027-04-11\x1b[2J"}, {"price": 600, "calendardate": "2027-04-12"}]}))
+        self.assertEqual(metasearch.calendar("EZE", "MAD", "2027-04", False), [("2027-04-12", 600, False)])
+
     def test_the_calendar_with_an_outbound_gives_the_returns_for_it(self):
         self.serve(fake.Session(graph={"calendarFlightPrices": [{"price": 929, "calendardate": "2027-06-23"}]}))
         self.assertEqual(metasearch.calendar("BUE", "MAD", "2027-06", True, "2027-06-09"), [("2027-06-23", 929, False)])
@@ -346,6 +378,32 @@ class FlightsTool(Base):
         self.assertEqual(glued["out"]["layovers"], [{"airport": "GRU", "minutes": 220, "overnight": True}])
         self.assertEqual((out["cost"], out["budget"]), (1, {"used_last_hour": 1, "streak_started_at": "2026-11-10T12:00:00Z",
                                                             "streak_seconds": 0, "safe_streak_seconds": 240, "shared": False}))
+
+    def test_hostile_names_arrive_capped_on_one_plain_line(self):
+        dirt = "\x1b[31m\x00\x7f\x9b\u202e\u200b"
+        trip = fake.itinerary(
+            [fake.segment([fake.flight("IB6844", "EZE", "MAD", "2027-04-14 23:55", "2027-04-15 16:15", operator="ZZ")], 740),
+             fake.segment([fake.flight("IB6843", "MAD", "EZE", "2027-04-28 23:59", "2027-04-29 08:35")], 756)],
+            [("Evil" + dirt + "Agency " + "X" * 10_000, 900.0)])
+        names = {"IB": "Bad" + dirt + "Air" + "Y" * 10_000, "ZZ": "Op\tAir\n" + "Z" * 10_000}
+        matrix = [{"id": "IB", "name": "Mx\x1b]0;title\x07" + "W" * 10_000, "lowestprice": 900.0, "stops": []}]
+        self.serve(fake.Session(result=fake.body([trip], matrix=matrix, names=names)))
+        out = self.run_tool()
+        row, = out["flights"]
+        self.assertEqual(row["seller"], "Evil [31m Agency " + "X" * 42 + "…")
+        self.assertEqual(row["airlines"], "Bad [31m Air" + "Y" * 47 + "…")
+        self.assertEqual(row["out"]["operated_by"], {"IB6844": "Op Air " + "Z" * 52 + "…"})
+        self.assertEqual(out["summary"]["by_airline"][0]["airline"], "Mx ]0;title W" + "W" * 46 + "…")
+        self.assertFalse([t for t in strings(out) if any(unicodedata.category(c) in ("Cc", "Cf") for c in t)])
+
+    def test_a_hostile_name_that_is_missing_or_only_dirt_is_a_question_mark(self):
+        self.assertEqual([metasearch.text(v) for v in (None, "", "\x1b\x00 \u202e", 0)], ["?", "?", "?", "0"])
+
+    def test_a_row_with_a_link_carries_its_site_and_one_without_carries_neither(self):
+        glued, operated, nonstop = self.run_tool()["flights"]
+        self.assertEqual((nonstop["link"], nonstop["site"]), ("https://seller.test/book", "seller.test"))
+        self.assertEqual(glued["site"], "www.turismocity.com.ar")
+        self.assertFalse({"link", "site"} & operated.keys())
 
     def test_the_summary_points_to_each_cheapest_and_the_fastest(self):
         out = self.run_tool()
@@ -741,6 +799,15 @@ class DatesToolAndTerminal(Base):
         self.assertTrue(printed.startswith("USD 800  JetSMART, Air Europa  from Agency B  (separate tickets)"))
         self.assertTrue(printed.rstrip().endswith("Cost: 1 search; streak of 0 s, of a safe 240 s"))
         self.assertEqual(json.loads(self.terminal("meta", "EZE", "MAD", "2027-04-14", "--json"))["cost"], 1)
+
+    def test_the_terminal_prints_hostile_names_plain_and_each_site_before_its_link(self):
+        trip = fake.itinerary([fake.segment([fake.flight("JA3078", "AEP", "MDZ", "2027-03-05 20:00", "2027-03-05 21:50")], 110)],
+                              [("Evil\x1b[2J\x9b31m\u202eAgency", 82.13)], url="https://\u0430pple.com/pay")
+        self.serve(fake.Session(result=fake.body([trip], names={"JA": "Jet\x1b]0;x\x07SMART"})))
+        printed = self.terminal("meta", "AEP", "MDZ", "2027-03-05").splitlines()
+        self.assertEqual(printed[0], "USD 82  Jet ]0;x SMART  from Evil [2J 31m Agency")
+        self.assertEqual(printed[2], "  xn--pple-43d.com  https://\u0430pple.com/pay")
+        self.assertFalse([c for c in "".join(printed) if unicodedata.category(c) in ("Cc", "Cf")])
 
     def test_the_terminal_says_when_the_count_is_this_sessions_only_and_prints_the_warning(self):
         self.serve(fake.Session())

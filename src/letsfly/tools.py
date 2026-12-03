@@ -136,21 +136,23 @@ class MetaBags(TypedDict):
 
 class MetaFlight(TypedDict):
     price: Annotated[float, "Total for all adults from the cheapest seller; its site may show the price per person"]
-    airlines: Annotated[str, "Airlines selling the legs"]
+    airlines: Annotated[str, f"Airlines selling the legs, each name at most {metasearch.NAME_MAX} characters"]
     bags: Annotated[MetaBags, "Bags the cheapest seller's fare includes"]
     out: Annotated[Direction, "First leg"]
     back: NotRequired[Annotated[Direction, "Return, or the second leg of a multi-city trip"]]
     more: NotRequired[Annotated[list[Direction], "Legs after the second, on a multi-city trip"]]
-    seller: Annotated[str, "Agency or airline whose site the link books at this price, the cheapest that sells it"]
+    seller: Annotated[str, Range(le=metasearch.NAME_MAX),
+                      "Agency or airline whose site the link books at this price, the cheapest that sells it"]
     bag_fee: NotRequired[Annotated[Fee, "Checked bags"]]
     changes: NotRequired[Annotated[Fee, "Changing the dates"]]
     refunds: NotRequired[Annotated[Fee, "A refund"]]
     self_transfer: NotRequired[Annotated[bool, "Separate tickets: a missed connection is the traveller's problem"]]
     link: NotRequired[Annotated[str, "Short local link to the cheapest seller's booking page"]]
+    site: NotRequired[Annotated[str, "Domain the link opens, in punycode when not ASCII; show it with the link"]]
 
 
 class AirlineLowest(TypedDict):
-    airline: Annotated[str, "Airline name"]
+    airline: Annotated[str, Range(le=metasearch.NAME_MAX), "Airline name"]
     lowest: Annotated[float, "Its lowest fare"]
     nonstop: NotRequired[Annotated[float, "Its lowest nonstop fare"]]
     one_stop: NotRequired[Annotated[float, "Its lowest fare with 1 stop"]]
@@ -499,7 +501,7 @@ def _meta_row(offer):
     if any(d.self_transfer for d in offer.directions):
         row["self_transfer"] = True
     if offer.link:
-        row["link"] = offer.link
+        row["link"], row["site"] = offer.link, offer.site
     return row
 
 
@@ -511,7 +513,7 @@ def _by_airline(matrix):
             continue
         stops = [(s or {}).get("price") if isinstance(s, dict) else None for s in (entry.get("stops") or [])]
         two_plus = [p for p in stops[2:] if isinstance(p, int | float)]
-        row = {"airline": entry.get("name") or entry.get("id") or "?", "lowest": round(entry["lowestprice"], 2)}
+        row = {"airline": metasearch.text(entry.get("name") or entry.get("id")), "lowest": round(entry["lowestprice"], 2)}
         for name, price in (("nonstop", stops[0] if stops else None), ("one_stop", stops[1] if len(stops) > 1 else None),
                             ("two_plus_stops", min(two_plus) if two_plus else None)):
             if isinstance(price, int | float):
