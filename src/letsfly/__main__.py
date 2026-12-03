@@ -64,7 +64,7 @@ def _flights(out):
                 stops = ", ".join(f"{x['airport']} {x['minutes'] // 60}h{x['minutes'] % 60:02d}" for x in leg["layovers"])
                 yield f"  {leg['route']}  {leg['depart']} > {leg['arrive']}  {leg['hours']} h  {leg['flights']}" + (f"  layovers: {stops}" if stops else "")
         if row.get("link"):
-            yield f"  {row['link']}"
+            yield f"  {row['site']}  {row['link']}" if row.get("site") else f"  {row['link']}"
 
 
 def _dates(out):

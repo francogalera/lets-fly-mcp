@@ -1,6 +1,6 @@
 """Minimal MCP server over stdio, one protocol version. Schemas come from type hints: Annotated carries the
-description (a str) and bounds (Range). A client may check results against outputSchema, so output objects allow
-extra fields and every tool's schema also takes the error object @tool returns instead of raising."""
+description (a str) and bounds (Range, on a string its length). A client may check results against outputSchema, so
+output objects allow extra fields and every tool's schema also takes the error object @tool returns instead of raising."""
 import functools
 import inspect
 import json
@@ -88,10 +88,11 @@ def _schema(hint):
             schema["description"] = m
         elif isinstance(m, Range):
             target = schema["anyOf"][0] if "anyOf" in schema else schema
+            low, high = ("minLength", "maxLength") if target.get("type") == "string" else ("minimum", "maximum")
             if m.ge is not None:
-                target["minimum"] = m.ge
+                target[low] = m.ge
             if m.le is not None:
-                target["maximum"] = m.le
+                target[high] = m.le
     return schema
 
 
@@ -106,6 +107,8 @@ def problems(value, schema, path=""):
         return [(path, f"{path}: must be one of {', '.join(schema['enum'])}")]
     if "minimum" in schema and value < schema["minimum"] or "maximum" in schema and value > schema["maximum"]:
         return [(path, f"{path}: out of range ({schema.get('minimum')} to {schema.get('maximum')})")]
+    if "maxLength" in schema and len(value) > schema["maxLength"]:
+        return [(path, f"{path}: longer than {schema['maxLength']} characters")]
     if kind == "array":
         return [p for i, v in enumerate(value) for p in problems(v, schema["items"], f"{path}[{i}]")]
     if kind != "object":

@@ -37,7 +37,7 @@ Each search command takes `--json`, which prints what the agent gets.
 
 ## Links
 
-The tools hand out short links, `http://127.0.0.1:18375/<id>`, because the agent sometimes altered booking links of about 300 characters when it copied them. The id is the hash of the link, so it can only open its own link.
+The tools hand out short links, `http://127.0.0.1:18375/<id>`, because the agent sometimes altered booking links of about 300 characters when it copied them. The id is the hash of the link, so it can only open its own link. A metasearch link comes with `site`, the domain it opens (in punycode when it is not ASCII), so you see where you will pay before you open it; Google Flights links are built locally.
 
 The core still mounts nothing: it prints each link on stderr, and the launcher keeps it on the host when the id matches. `flights links` redirects each id, only on 127.0.0.1, as a user service that every install sets up and restarts (systemd on Linux, launchd on macOS). The port never changes and the files last, so links in old answers keep working.
 
