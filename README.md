@@ -1,6 +1,6 @@
 # Lets fly
 
-Very fast flight search for your terminal, and an MCP server for your agent: real Google Flights fares and the cheapest dates in a range, every seller's fares from a flight metasearch that compares agencies and airlines, with short links to the booking pages. On Linux and macOS. Secure by default: it runs sandboxed in Docker and reaches only the sites it reads, with no API keys and no accounts.
+An MCP server that lets your AI agent search flights, and a `flights` command that runs the same searches in your terminal. Fares and the cheapest dates in a range come from Google Flights, and a metasearch adds what each agency and airline charges for the same trip. Every result has a short link to its booking page. It works on Linux and macOS and runs inside Docker, reaching only the sites it reads. You need no API keys or accounts.
 
 ![An MCP server for your agent in Claude Desktop, then flight search in the terminal](https://github.com/user-attachments/assets/19d72cf7-3349-45ba-b9f8-ff53cff19ce3)
 
@@ -37,13 +37,13 @@ Each search command takes `--json`, which prints what the agent gets.
 
 ## Links
 
-The tools hand out short links, `http://127.0.0.1:18375/<id>`, because the agent sometimes altered booking links of about 300 characters when it copied them. The id is the hash of the link, so it can only open its own link. A metasearch link comes with `site`, the domain it opens (in punycode when it is not ASCII), so you see where you will pay before you open it; Google Flights links are built locally.
+Results carry short links, `http://127.0.0.1:18375/<id>`, because the agent sometimes changed the 300-character booking URLs when it copied them. Each id is a hash of its URL, so it opens only that page. Metasearch results add `site`, the domain you will pay on.
 
-The core still mounts nothing: it prints each link on stderr, and the launcher keeps it on the host when the id matches. `flights links` redirects each id, only on 127.0.0.1, as a user service that every install sets up and restarts (systemd on Linux, launchd on macOS). The port never changes and the files last, so links in old answers keep working.
+`flights links` serves the redirects on 127.0.0.1 only, as a user service the installer keeps running. Links never expire, though the fare behind one can sell out.
 
 ## Security
 
-Each session gets its own internal network and two read-only, unprivileged containers:
+Each session gets its own internal network, a second one through which only its proxy goes out, and two read-only, unprivileged containers:
 
 - **Core**: letsfly, the MCP server and the terminal commands, with no network of its own and nothing mounted.
 - **Proxy**: the only way out. It lets HTTPS through only to the allowed hosts and logs every attempt. Its one mount is a read-only file where the host logs each metasearch search, block and query (time, egress IP, session), so every session on this machine shares one budget per IP. It learns that IP from the metasearch's edge, with a request that spends no search and is logged like the rest.

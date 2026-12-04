@@ -86,6 +86,21 @@ class Server(unittest.TestCase):
         self.assertFalse(converse(call(3, "test_wait", {"seconds": 0}))[0]["result"]["isError"])
 
 
+    def test_a_line_that_is_not_an_object_gets_an_error_and_the_server_goes_on(self):
+        for line in ("5", "null", "true", '"x"', "[]", '[{"jsonrpc":"2.0","id":1,"method":"ping"}]'):
+            with self.subTest(line):
+                stdin, stdout = sys.stdin, sys.stdout
+                sys.stdin = io.StringIO(line + "\n" + '{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
+                sys.stdout = io.StringIO()
+                try:
+                    mcp.serve()
+                    replies = [json.loads(r) for r in sys.stdout.getvalue().splitlines()]
+                finally:
+                    sys.stdin, sys.stdout = stdin, stdout
+                self.assertEqual(replies, [{"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
+                                           {"jsonrpc": "2.0", "id": 7, "result": {}}])
+
+
 class Instructions(unittest.TestCase):
     """ChatGPT reads the first 512 characters; Codex cuts plugin servers' instructions and tool descriptions at 1,000 bytes."""
 

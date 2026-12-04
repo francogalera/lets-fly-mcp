@@ -81,13 +81,17 @@ sweep() {
 
 # A removed container's endpoint can outlive it by a moment
 remove_network() {
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    docker network rm "$SESSION" >/dev/null 2>&1 && return
-    sleep 0.2
+  local net
+  for net in "$SESSION" "$SESSION-out"; do
+    docker network inspect "$net" >/dev/null 2>&1 || continue
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      docker network rm "$net" >/dev/null 2>&1 && break
+      sleep 0.2
+    done
   done
 }
 
-# Appends the proxy's log as it is written and removes the network once the proxy is gone
+# Appends the proxy's log as it is written and removes the networks once the proxy is gone
 watch_proxy() {
   mkdir -p "$(dirname "$LOG")"
   docker logs -f "$SESSION-proxy" 2>/dev/null |
@@ -128,7 +132,7 @@ budget_file() {
 start_proxy() {
   budget_file
   docker run -d --rm --init --pull never --name "$SESSION-proxy" --label "flights.pid=$$" --label flights.role=proxy \
-    --cap-drop=ALL --security-opt=no-new-privileges --read-only --memory=128m --pids-limit=64 \
+    --network "$SESSION-out" --cap-drop=ALL --security-opt=no-new-privileges --read-only --memory=128m --pids-limit=64 \
     --mount "type=bind,src=$BUDGET,dst=/budget.log,readonly" \
     "$PROXY_IMAGE" 3128 "$ALLOW" "$SESSION" "$METASEARCH" >/dev/null
   docker network connect --alias proxy "$SESSION" "$SESSION-proxy"
@@ -174,6 +178,8 @@ sweep
 watcher=
 trap cleanup EXIT
 docker network create --internal --label "flights.pid=$$" "$SESSION" >/dev/null
+# The proxy's way out, shared with no other container, so nothing outside the session reaches its port
+docker network create --label "flights.pid=$$" "$SESSION-out" >/dev/null
 
 # The core starts first and the proxy comes up meanwhile. docker runs in the background so that a signal reaches
 # this script (on_signal). The MCP needs its stdin, passed through fd 3

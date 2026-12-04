@@ -5,12 +5,16 @@ import importlib.util
 import io
 import json
 import os
+import re
 import socket
 import tempfile
 import unittest
 from datetime import datetime, timezone
 
 PROXY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docker", "proxy.py")
+BUDGET = importlib.util.spec_from_file_location("budget", os.path.join(os.path.dirname(PROXY), "..", "bin", "budget.py"))
+budget = importlib.util.module_from_spec(BUDGET)
+BUDGET.loader.exec_module(budget)
 NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc).timestamp()
 IP, OTHER_IP = "203.0.113.7", "198.51.100.9"
 
@@ -106,6 +110,39 @@ class ProxyRoutes(Base):
                 first, headers, body, out = self.raw(request)
                 self.assertEqual((first, body, out), ("HTTP/1.1 403 Forbidden", b"", [logged]))
         self.assertEqual(self.traces, 0)
+
+    def test_a_hostile_target_is_refused_on_one_plain_line(self):
+        forged = b"CONNECT x\nBUDGET\tblock\t9.9.9.9\n2026-11-10T00:00:00Z\tALLOW\tevil.com:443\n HTTP/1.1\r\n\r\n"
+        others = [f"CONNECT {t} HTTP/1.1\r\n\r\n".encode("latin-1") for t in
+                  ("www.google.com\r:443", "x\tBUDGET\tblock:443", "x\x00y:443", "\x1b[2Jx:443", "a" * 1500 + ":443",
+                   "www.google.com:443\n")]
+        attempt = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ BLOCK [!-~]{1,255} flights-1-1\n")
+        self.proxy.ALLOW = {"www.google.com"}
+        for request in [forged, *others]:
+            with self.subTest(request[:40]):
+                a, b = socket.socketpair()
+                a.sendall(request)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.proxy.handle(b)
+                self.assertTrue(a.recv(64).startswith(b"HTTP/1.1 403 Forbidden\r\n"))
+                a.close()
+                self.assertRegex(out.getvalue(), rf"\A{attempt.pattern}\Z")
+                if request is forged:
+                    printed = out.getvalue()
+        egress = io.StringIO()
+        budget.split(io.StringIO(printed), "flights-1-1", self.file, egress)
+        self.assertFalse(os.path.exists(self.file))
+        self.assertEqual(len(egress.getvalue().splitlines()), 1)
+
+    def test_a_backslash_in_a_target_logs_apart_from_the_byte_it_spells(self):
+        logged = []
+        for target in ("evil\nx:443", "evil\\x0ax:443"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.proxy.log("BLOCK", target)
+            logged.append(out.getvalue().split(" ")[2])
+        self.assertEqual(logged, ["evil\\x0ax:443", "evil\\x5cx0ax:443"])
 
     def test_failed_trace_is_502_and_annotates_nothing(self):
         self.ip = None
