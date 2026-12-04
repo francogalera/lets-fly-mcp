@@ -21,6 +21,7 @@ BUDGET_FILE = "/budget.log"
 HOUR, BLOCK_TTL, TRACE_TTL, PER_HOUR = 3600, 13 * 3600, 60, 240
 RESET = 390
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
+SHOWN = 255
 LINE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) (spend|block|graphql) (\S+) (flights-\d+-\d+)")
 ROUTES = {("GET", "/budget"): None, ("POST", "/budget/spend"): "spend", ("POST", "/budget/block"): "block",
           ("POST", "/budget/graphql"): "graphql"}
@@ -32,8 +33,10 @@ measured = [None, 0.0]
 
 
 def log(verdict, target):
+    # target comes from the core: escaped, a byte of it can start no other field or line of the log
+    shown = "".join(c if "!" <= c <= "~" and c != "\\" else f"\\x{ord(c):02x}" for c in target)[:SHOWN] or "?"
     with lock:
-        print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {verdict} {target} {SESSION}", flush=True)
+        print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {verdict} {shown} {SESSION}", flush=True)
 
 
 def fetch_trace():

@@ -85,6 +85,19 @@ class Record(unittest.TestCase):
             self.assertEqual([x for x in out if not x.startswith("flights: ")], ["Traceback", "after"])
             self.assertEqual(sum(x.startswith("flights: links of this session cannot be kept in ") for x in out), 1)
 
+    def test_an_index_it_cannot_append_to_keeps_the_session_file_whole_and_says_so(self):
+        with tempfile.TemporaryDirectory() as root:
+            index = os.path.join(root, links.INDEX)
+            os.mkdir(index)  # a folder where the index goes
+            session, passthrough = os.path.join(root, "2027", "03", "24", "x.tsv"), io.StringIO()
+            links.record(io.StringIO(line(URL) + line(SELLER)), session, passthrough, index)
+            with open(session, encoding="utf-8") as f:
+                self.assertEqual(f.read(), f"{links.key(URL)}\t{URL}\n{links.key(SELLER)}\t{SELLER}\n")
+            out = passthrough.getvalue().splitlines()
+            self.assertEqual(len(out), 1)
+            self.assertTrue(out[0].startswith(f"flights: new links of this session open once the link server restarts: "
+                                              f"{index} "), out[0])
+
     def test_the_recorder_reads_utf8_whatever_the_locale(self):
         not_utf8 = b"LINK abcdefgh https://example.test/\xff\n"  # passes through as it came
         with tempfile.TemporaryDirectory() as root:
@@ -92,9 +105,12 @@ class Record(unittest.TestCase):
                                input=(line(SELLER) + "año\n").encode() + not_utf8, capture_output=True, timeout=30,
                                env={"LC_ALL": "C", "PATH": os.environ.get("PATH", "")})
             self.assertEqual(r.stderr, "año\n".encode() + not_utf8)
-            [path] = [os.path.join(d, f) for d, _, files in os.walk(root) for f in files]
-            with open(path, encoding="utf-8") as f:
-                self.assertEqual(f.read(), f"{links.key(SELLER)}\t{SELLER}\n")
+            paths = sorted(os.path.join(d, f) for d, _, files in os.walk(root) for f in files)
+            self.assertEqual(len(paths), 2)
+            for path in paths:
+                with open(path, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), f"{links.key(SELLER)}\t{SELLER}\n")
+            self.assertIn(os.path.join(root, links.INDEX), paths)
 
 
 class Server(unittest.TestCase):
@@ -103,7 +119,8 @@ class Server(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = folder.name
         self.session = os.path.join(self.root, "2027", "03", "24", "164737-mcp-1.tsv")
-        links.record(io.StringIO(line(URL)), self.session, io.StringIO())
+        self.index = os.path.join(self.root, links.INDEX)
+        links.record(io.StringIO(line(URL)), self.session, io.StringIO(), self.index)
         with open(os.path.join(self.root, f"{links.key(OLD)}.html"), "w") as f:
             f.write(f"a page from the file:// links, which the server ignores: {OLD}")
         self.httpd = links.server(self.root, port=0)
@@ -129,13 +146,12 @@ class Server(unittest.TestCase):
 
     def test_a_session_that_starts_after_the_server_opens_too(self):
         links.record(io.StringIO(line(SELLER)), os.path.join(self.root, "2027", "03", "25", "090000-mcp-2.tsv"),
-                     io.StringIO())
+                     io.StringIO(), self.index)
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 302)
 
     def test_a_link_appended_after_a_refresh_opens_too(self):
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 404)
-        with open(self.session, "a", encoding="utf-8") as f:
-            f.write(f"{links.key(URL + '&x=1')}\t{URL}&x=1\n")
+        links.record(io.StringIO(line(URL + "&x=1")), self.session, io.StringIO(), self.index)
         self.assertEqual(self.get(f"/{links.key(URL + '&x=1')}")[:2], (302, URL + "&x=1"))
 
     def test_an_unknown_id_reads_no_file_that_did_not_grow(self):
@@ -144,7 +160,7 @@ class Server(unittest.TestCase):
         self.assertEqual(opened.call_count, 0)
 
     def test_a_url_beyond_ascii_goes_out_percent_encoded(self):
-        links.record(io.StringIO(line(SELLER)), self.session, io.StringIO())
+        links.record(io.StringIO(line(SELLER)), self.session, io.StringIO(), self.index)
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[:2],
                          (302, "https://www.seller.example/canc%C3%BAn-desde-buenos-aires.html"))
 
@@ -156,14 +172,35 @@ class Server(unittest.TestCase):
             self.assertEqual(self.get(path, host)[:2], (404, None), (path, host))
 
     def test_a_line_still_being_written_waits(self):
-        partial = os.path.join(self.root, "2027", "03", "26", "100000-mcp-3.tsv")
-        os.makedirs(os.path.dirname(partial))
-        with open(partial, "w", encoding="utf-8") as f:
+        with open(self.index, "a", encoding="utf-8") as f:
             f.write(f"{links.key(SELLER)}\t{SELLER[:30]}")
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 404)
-        with open(partial, "a", encoding="utf-8") as f:
+        with open(self.index, "a", encoding="utf-8") as f:
             f.write(f"{SELLER[30:]}\n")
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 302)
+
+
+    def test_unknown_ids_cost_the_same_over_10000_files_and_a_later_link_opens_next(self):
+        with tempfile.TemporaryDirectory() as root:
+            for i in range(10_000):
+                path = os.path.join(root, "2026", f"{i % 12 + 1:02d}", f"{i % 28 + 1:02d}", f"{i:06d}-mcp-1.tsv")
+                links.record(io.StringIO(line(f"{URL}&n={i}")), path, io.StringIO())
+            httpd = links.server(root, port=0)
+            threading.Thread(target=httpd.serve_forever, args=(0.05,), daemon=True).start()
+            self.httpd, old = httpd, self.httpd
+            try:
+                self.assertEqual(self.get(f"/{links.key(URL + '&n=9999')}")[0], 302)
+                started = time.monotonic()
+                missed = [self.get(f"/{links.key(f'https://nowhere.test/{i}')}")[0] for i in range(100)]
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertEqual(set(missed), {404})
+                links.record(io.StringIO(line(SELLER)), os.path.join(root, "2026", "12", "01", "x.tsv"), io.StringIO(),
+                             os.path.join(root, links.INDEX))
+                self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 302)
+            finally:
+                self.httpd = old
+                httpd.shutdown()
+                httpd.server_close()
 
 
 class Ensure(unittest.TestCase):

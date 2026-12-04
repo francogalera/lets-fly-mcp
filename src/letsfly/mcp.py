@@ -199,5 +199,9 @@ def serve(instructions=None):
             except json.JSONDecodeError:
                 _write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}})
                 continue
+            if not isinstance(msg, dict):
+                # A batch too: the protocol version spoken here has none
+                _write({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                continue
             if "id" in msg and "method" in msg:
                 pool.submit(_respond, msg)

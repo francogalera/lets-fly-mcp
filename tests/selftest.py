@@ -208,8 +208,9 @@ def google_honors_filters():
 
 
 def probe_network(pid):
-    nets = subprocess.run(["docker", "network", "ls", "-q", "--filter", f"label=flights.pid={pid}"],
-                          capture_output=True, text=True).stdout.split()
+    nets = [name for name in subprocess.run(["docker", "network", "ls", "--format", "{{.Name}}", "--filter",
+                                             f"label=flights.pid={pid}"], capture_output=True, text=True).stdout.split()
+            if not name.endswith("-out")]
     if not nets:
         return None
     code = r'''
@@ -224,12 +225,52 @@ def direct():
         return "connects"
     except OSError:
         return "no network"
-print(proxy("www.google.com:443"), proxy("example.com:443"), direct())
+def dns():
+    try:
+        socket.getaddrinfo("example.com", 443)
+        return "dns resolves"
+    except OSError:
+        return "no dns"
+def udp53():
+    query = bytes.fromhex("abcd01000001000000000000076578616d706c6503636f6d0000010001")  # A example.com
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(3)
+    try:
+        u.sendto(query, ("1.1.1.1", 53))
+        u.recv(512)
+        return "udp53 answered"
+    except OSError:
+        return "no udp53"
+print(proxy("www.google.com:443"), proxy("example.com:443"), direct(), dns(), udp53())
 '''
     r = subprocess.run(["docker", "run", "--rm", "--pull", "never", "--network", nets[0], "--cap-drop=ALL",
                         "--security-opt=no-new-privileges", "--entrypoint", "/usr/local/bin/python3", IMAGE,
                         "-I", "-c", code], capture_output=True, text=True, timeout=60)
     return r.stdout.strip() or r.stderr.strip()[-200:]
+
+
+def probe_outside(pid):
+    """From the default bridge, where any other container lands, each address of the session's proxy on its port."""
+    ids = subprocess.run(["docker", "ps", "-q", "--filter", f"label=flights.pid={pid}", "--filter",
+                          "label=flights.role=proxy"], capture_output=True, text=True).stdout.split()
+    if not ids:
+        return None
+    networks = json.loads(subprocess.run(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", ids[0]],
+                                         capture_output=True, text=True).stdout or "{}")
+    ips = [n["IPAddress"] for n in networks.values() if n.get("IPAddress")]
+    code = f'''
+import socket
+for ip in {ips!r}:
+    try:
+        socket.create_connection((ip, 3128), timeout=3).close()
+        print(ip, "connects")
+    except OSError:
+        print(ip, "unreachable")
+'''
+    r = subprocess.run(["docker", "run", "--rm", "--pull", "never", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                       "--entrypoint", "/usr/local/bin/python3", IMAGE, "-I", "-c", code],
+                       capture_output=True, text=True, timeout=60)
+    return r.stdout.split() if r.returncode == 0 else None
 
 
 def probe_mounts(pid):
@@ -296,8 +337,11 @@ def main():
         fits("cheapest_dates", schemas.get("cheapest_dates"), res)
         live_metasearch(mcp, schemas)
         verdict = probe_network(mcp.p.pid)
-        check("network: google passes, example.com 403, no direct connection",
-              verdict == "200 403 no network", verdict or "could not find the session network")
+        check("network: google passes, example.com 403, no direct connection, no DNS, no UDP 53",
+              verdict == "200 403 no network no dns no udp53", verdict or "could not find the session network")
+        reach = probe_outside(mcp.p.pid)
+        check("network: containers outside the session cannot reach the proxy",
+              bool(reach) and reach[1::2] == ["unreachable"] * (len(reach) // 2), " ".join(reach or ["no proxy found"]))
         probe_mounts(mcp.p.pid)
     except Exception as e:  # noqa: BLE001
         check("MCP", False, f"{type(e).__name__}: {e}")

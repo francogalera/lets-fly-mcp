@@ -22,6 +22,8 @@ ON = os.environ.get("FLIGHTS_LINKS") == "1"
 # Surrogates are bytes that were not UTF-8, which no url holds
 LINE = re.compile(r"LINK ([a-z2-7]{8}) (https://[^\s\"'<>\\\ud800-\udfff]+)\n?")
 ID = re.compile(r"/([a-z2-7]{8})")
+# Every recorder also appends here, so an unknown id costs the server one stat however many session files there are
+INDEX = "index.tsv"
 _lock = threading.Lock()
 
 
@@ -52,10 +54,11 @@ def session_file(root, name, now=None):
     return os.path.join(root, time.strftime("%Y/%m/%d", now), f"{time.strftime('%H%M%S', now)}-{name}.tsv")
 
 
-def record(lines, path, passthrough):
-    """Appends "<id>\\t<url>" for each valid LINK line, once per id, to path, which is made at the first link; every
-    other line goes to passthrough. It never stops reading: the core's stderr has no other reader."""
-    seen, out, broken = set(), None, False
+def record(lines, path, passthrough, index=None):
+    """Appends "<id>\\t<url>" for each valid LINK line, once per id, to path, which is made at the first link, and to
+    index when given; every other line goes to passthrough. It never stops reading: the core's stderr has no other
+    reader."""
+    seen, out, broken, unindexed = set(), None, False, False
     try:
         for line in lines:
             found = LINE.fullmatch(line)
@@ -76,6 +79,18 @@ def record(lines, path, passthrough):
                 broken = True
                 passthrough.write(f"flights: links of this session cannot be kept in {path}: {e}\n")
                 passthrough.flush()
+                continue
+            if index is None or unindexed:
+                continue
+            try:
+                # One write per line: appends of several recorders interleave whole lines
+                with open(index, "a", encoding="utf-8") as shared:
+                    shared.write(f"{found.group(1)}\t{found.group(2)}\n")
+            except OSError as e:
+                unindexed = True
+                passthrough.write(f"flights: new links of this session open once the link server restarts: {index} "
+                                  f"cannot be appended to: {e}\n")
+                passthrough.flush()
     finally:
         if out is not None:
             try:
@@ -85,7 +100,8 @@ def record(lines, path, passthrough):
 
 
 class Index:
-    """Every id in the session files under root. Files only grow, so a refresh reads what each one gained."""
+    """Every id in the session files under root. Files only grow, so a read takes what each one gained; after the
+    first full refresh, an unknown id reads only the shared index."""
 
     def __init__(self, root):
         self.root, self.urls, self.offsets = root, {}, {}
@@ -94,7 +110,7 @@ class Index:
     def get(self, id):
         with self.lock:
             if id not in self.urls:
-                self.refresh()
+                self._read(os.path.join(self.root, INDEX))
             return self.urls.get(id)
 
     def refresh(self):
@@ -197,7 +213,7 @@ if __name__ == "__main__":
     if command == "record":  # record ROOT NAME, from the core's stderr, which is UTF-8 whatever the host's locale
         for stream in (sys.stdin, sys.stderr):
             stream.reconfigure(encoding="utf-8", errors="surrogateescape")
-        record(sys.stdin, session_file(*args), sys.stderr)
+        record(sys.stdin, session_file(*args), sys.stderr, os.path.join(args[0], INDEX))
     elif command == "serve":  # serve ROOT
         server(args[0]).serve_forever()
     elif command == "ensure":

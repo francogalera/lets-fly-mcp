@@ -50,6 +50,9 @@ class BudgetLogTest(unittest.TestCase):
             "BUDGET spend not-an-ip\n",
             "BUDGET spend 203.0.113.9 flights-1-1\n",
             "BUDGET spend\n",
+            "BUDGET\tblock\t9.9.9.9\n",
+            "BUDGET block  9.9.9.9\n",
+            "BUDGET block 9.9.9.9\r\n",
             "LISTEN 3128\n",
         )
         self.assertEqual((self.written(), out), ("", ""))

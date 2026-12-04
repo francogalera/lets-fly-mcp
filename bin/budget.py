@@ -15,8 +15,8 @@ STAMP = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def budget_line(line, session, now):
-    """The file line for a proxy's "BUDGET KIND IP", or None when it does not fit."""
-    fields = line.split()
+    """The file line for a proxy's "BUDGET KIND IP", exactly, or None when it does not fit."""
+    fields = line[:-1].split(" ") if line.endswith("\n") else line.split(" ")
     if len(fields) != 3 or fields[0] != "BUDGET" or fields[1] not in KINDS:
         return None
     try:
