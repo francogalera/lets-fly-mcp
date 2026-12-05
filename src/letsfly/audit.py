@@ -44,7 +44,7 @@ def pair_prices():
     try:
         for origin, destination in ROUND_TRIPS:
             labels.clear()
-            rows = tools.search_flights(origin, destination, day(60), day(67), limit=20).get("flights", [])
+            rows = tools.google_flights(origin, destination, day(60), day(67), limit=20).get("flights", [])
             quotes = {(float(m[1].replace(",", "")), _clock(m[2], m[3], m[4]), _clock(m[5], m[6], m[7]))
                       for m in filter(None, map(QUOTE.search, labels))}
             for row in rows:
@@ -60,9 +60,9 @@ def dates_match_search():
     """The cheapest price per date is the cheapest option a search for that date returns."""
     agree = total = 0
     for origin, destination, trip in SWEEPS:
-        rows = tools.cheapest_dates(origin, destination, day(60), day(66), trip_days=trip, limit=60).get("dates", [])
+        rows = tools.google_dates(origin, destination, day(60), day(66), trip_days=trip, limit=60).get("dates", [])
         for row in rows[:2]:
-            best = tools.search_flights(origin, destination, row["date"], row.get("return"), limit=1).get("flights", [])
+            best = tools.google_flights(origin, destination, row["date"], row.get("return"), limit=1).get("flights", [])
             total += 1
             agree += bool(best) and best[0]["price"] == row["price"]
     check("cheapest_dates equals the cheapest search_flights row", total and agree == total, f"{agree}/{total}")
@@ -72,11 +72,11 @@ def burst():
     """Back-to-back sweeps and round trips load without errors or missing dates."""
     start, errors, missing = time.monotonic(), 0, 0
     for origin, destination, trip in SWEEPS:
-        out = tools.cheapest_dates(origin, destination, day(75), day(88), trip_days=trip, limit=60)
+        out = tools.google_dates(origin, destination, day(75), day(88), trip_days=trip, limit=60)
         errors += "error" in out
         missing += len(out.get("missing_dates", []))
     for origin, destination in BURST:
-        out = tools.search_flights(origin, destination, day(75), day(89), limit=5)
+        out = tools.google_flights(origin, destination, day(75), day(89), limit=5)
         # A search without flights loaded fine: only a page that failed counts against the burst
         errors += "error" in out and out["error"]["type"] not in NO_RESULTS
     check("burst of 3 sweeps and 5 round trips", not errors and not missing,

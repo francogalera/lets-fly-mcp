@@ -1,0 +1,296 @@
+"""Fares from both sources for one trip: Google Flights and the metasearch searched together, joined into one fare
+per itinerary, and the dates of a range confirmed live. tools.py shapes what comes out of here for the agent."""
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+from letsfly import airports, errors, metasearch, search
+
+# Google's cheapest dates miss those where an agency undercuts it, so the dates other users found cheapest join them
+GOOGLE_TOP, STORED_TOP = 3, 2
+# A search that found nothing still heard every seller; one that failed did not
+NONE_FOUND = (search.NoFlights, search.NoReturnFlights, search.NoRoundTripFare, search.FilteredOut)
+# The metasearch runs one search at a time; its own threads keep Google's pages from waiting on it
+LIVE = ThreadPoolExecutor(max_workers=2, thread_name_prefix="letsfly-live")
+HIGHLIGHTS = {
+    "cheapest_nonstop": lambda o: all(not d.layovers for d in o.directions),
+    "cheapest_single_ticket": lambda o: not any(d.self_transfer for d in o.directions),
+    "cheapest_with_carry_on": lambda o: o.carry_on == 1,
+    "cheapest_with_checked_bag": lambda o: o.checked == 1,
+}
+
+
+@dataclass
+class Fare:
+    """One itinerary at one fare from either source: a Google trip or a metasearch offer."""
+    directions: list
+    price: float | None
+    carry_on: int | None
+    checked: int | None
+    estimated: bool = False
+    trip: object = None
+    offer: object = None
+
+
+@dataclass
+class Found:
+    """What one search gives the reply: the joined fares, Google's codeshares, and what to say about the sellers."""
+    fares: list[Fare] = field(default_factory=list)
+    shared: list = field(default_factory=list)
+    reference: dict | None = None
+    matrix: list = field(default_factory=list)
+    cost: int = 0
+    every: bool = False
+    pause: int | None = None
+    notes: list[str] = field(default_factory=list)
+    error: Exception | None = None
+
+
+@dataclass
+class Dates:
+    """What one sweep gives the reply: Google's price per date, the live fares that beat it, and the sellers."""
+    sweep: list
+    missing: list
+    lowest: dict = field(default_factory=dict)
+    cost: int = 0
+    every: bool = False
+    pause: int | None = None
+    note: str | None = None
+
+
+def flight_code(leg):
+    return leg.flight_number if leg.flight_number.startswith(leg.airline) else f"{leg.airline}{leg.flight_number}"
+
+
+def priced(trip):
+    """The itinerary that carries the fare: on a round trip, the return quoted for that outbound."""
+    if not isinstance(trip, tuple):
+        return trip
+    outbound, back = trip
+    return back if back.price is not None else outbound
+
+
+def varied(trips):
+    """The cheapest trip of each distinct outbound first, then the rest, keeping price order within each."""
+    seen, first, rest = set(), [], []
+    for trip in trips:
+        outbound = trip[0] if isinstance(trip, tuple) else trip
+        key = tuple((leg.airline, leg.flight_number, leg.departs) for leg in outbound.legs)
+        (rest if key in seen else first).append(trip)
+        seen.add(key)
+    return first + rest
+
+
+def keeps(offer, max_stops, codes, hours, back_hours):
+    """Whether a metasearch offer meets the filters Google got in its URL."""
+    most = {"ANY": None, "NON_STOP": 0, "ONE_STOP": 1, "TWO_PLUS_STOPS": 2}[max_stops]
+    directions = offer.directions
+    if most is not None and any(len(d.layovers) > most for d in directions):
+        return False
+    if codes and any(leg.airline not in codes for d in directions for leg in d.legs):
+        return False
+    if hours and not hours[0] <= directions[0].legs[0].departs.hour <= hours[1]:
+        return False
+    return not back_hours or back_hours[0] <= directions[1].legs[0].departs.hour <= back_hours[1]
+
+
+def chosen(fares, limit):
+    """The fares to show, cheapest of each distinct outbound first, and the summary's indexes; a fare the summary
+    points to that falls past the limit is appended, so every index opens a row."""
+    by_price = sorted(fares, key=lambda f: (f.price is None, f.price or 0))
+    picked = [f for _, f in varied([(f.directions[0], f) for f in by_price])][:limit]
+    picks = {name: next((f for f in by_price if test(f)), None) for name, test in HIGHLIGHTS.items()}
+    picks["fastest"] = min(by_price, key=lambda f: sum(d.minutes for d in f.directions), default=None)
+    missing = {id(f): f for f in picks.values() if f is not None and not any(f is c for c in picked)}
+    picked += sorted(missing.values(), key=lambda f: (f.price is None, f.price or 0))
+    summary = {name: next(i for i, f in enumerate(picked) if f is fare)
+               for name, fare in picks.items() if fare is not None}
+    return picked, summary
+
+
+def _google(trips):
+    for trip in trips:
+        outbound, back = trip if isinstance(trip, tuple) else (trip, None)
+        fare = priced(trip)
+        yield Fare([outbound, back] if back else [outbound], fare.price, fare.carry_on, fare.checked,
+                   bool(back and back.price is None and outbound.price is not None), trip=trip)
+
+
+def _offers(offers, max_stops, codes, hours, back_hours):
+    return [Fare(o.directions, o.price, o.carry_on, o.checked, offer=o) for o in offers
+            if keeps(o, max_stops, codes, hours, back_hours)]
+
+
+def _itinerary(fare):
+    """The flights a fare flies and whether on separate tickets: two fares with the same are one itinerary."""
+    return (tuple(tuple((flight_code(leg), leg.departs) for leg in d.legs) for d in fare.directions),
+            any(d.self_transfer for d in fare.directions))
+
+
+def _adds_a_bag(fare, cheaper):
+    return any((mine or 0) > (theirs or 0) for mine, theirs in ((fare.carry_on, cheaper.carry_on),
+                                                                 (fare.checked, cheaper.checked)))
+
+
+def join(fares):
+    """One fare per itinerary, its lowest; a dearer one stays apart when it includes a bag the cheaper ones do not
+    confirm. A pair priced at its outbound never stands for a quoted one."""
+    kept = {}
+    for fare in sorted(fares, key=lambda f: (f.price is None, f.estimated, f.price or 0)):
+        same = kept.setdefault(_itinerary(fare), [])
+        if all(_adds_a_bag(fare, other) for other in same):
+            same.append(fare)
+    return [fare for same in kept.values() for fare in same]
+
+
+def _place(codes):
+    """The one code the metasearch takes for these airports: the airport, or the city code of all its airports."""
+    if len(codes) == 1:
+        return codes[0]
+    return next((city for city, (_, members) in airports.METROS.items()
+                 if city in airports.CITY_CODES and set(codes) == set(members)), None)
+
+
+def _trip(query):
+    """The trip as the metasearch takes it, or None when it cannot price it: another currency, or airports of more
+    than one city on a side."""
+    origin, destination = _place(query.origins), _place(query.destinations)
+    if query.currency != "USD" or not origin or not destination:
+        return None
+    return [(origin, destination, query.dates[0])] + [(destination, origin, day) for day in query.dates[1:]]
+
+
+def _unpriced(query):
+    """Why only Google priced a trip _trip turned down."""
+    if query.currency != "USD":
+        return "Fares from some sellers only: the other sellers price in USD only"
+    return "Fares from some sellers only: every seller takes one airport, or the airports of one city, per side"
+
+
+def _why_some(failed, reference=False):
+    """Why some sellers only answered when no time for the rest is known: one failed, which a retry asks again (a
+    failed search is not cached), or the budget may be blocked."""
+    if failed:
+        missing = "a cheaper fare and the price reference may be missing" if reference else "a cheaper fare may be missing"
+        return f"Some sellers did not answer, so {missing}; searching the same trip again in a few minutes may bring them"
+    return "Some sellers are unavailable, usually for hours, so a cheaper fare may be missing"
+
+
+def _log(e):
+    """A source that failed while the reply still answers: its error on stderr, one JSON line, so it can be traced.
+    The line starts with {, so links.record never takes it for a link."""
+    print(json.dumps(errors.payload(e), ensure_ascii=False), file=sys.stderr, flush=True)
+
+
+def _live(legs, adults, cabin, round_trip):
+    """The metasearch's search for one trip, run on its own thread: (result or None, searches spent, error, seconds
+    until every seller is back). While its budget asks for a go-ahead only its cache answers, and else Google alone."""
+    try:
+        result, cost = metasearch.search(legs, adults, cabin, round_trip=round_trip, until_paused=True)
+        return result, cost, None, 0
+    except metasearch.Paused as paused:
+        return None, 0, None, paused.seconds
+    except Exception as e:  # noqa: BLE001 - a failed metasearch leaves Google's fares to answer
+        return None, int(metasearch.spent()), e, None
+
+
+def flights(query, max_stops, cabin, live):
+    """Both sources for one trip, the metasearch on its own thread while Google loads, joined. live=False asks Google
+    alone. A Google error with no fare at all comes back in error, for the caller to raise."""
+    legs = _trip(query) if live else None
+    meta = LIVE.submit(_live, legs, query.adults, cabin, len(legs) == 2) if legs else None
+    try:
+        trips, lost, reference = search.flights(query)
+        google_error = None
+    except errors.FlightsError as e:  # the metasearch's fares may still answer
+        trips, lost, reference, google_error = [], 0, None, e
+    result, cost, meta_error, pause = meta.result() if meta else (None, 0, None, None)
+    asked, shared = search.split(trips, query.airlines)
+    fares = list(_google(asked))
+    if result:
+        fares += _offers(result["offers"], max_stops, query.airlines, query.window, query.return_window)
+    google_failed = google_error is not None and not isinstance(google_error, NONE_FOUND)
+    for failed in (google_error if google_failed and fares else None, meta_error):
+        if failed is not None:
+            _log(failed)
+    every = result is not None and meta_error is None and not google_failed
+    notes = []
+    if lost:
+        notes.append(f"The return page failed to load for {lost} of the outbounds, so their round trips are missing")
+    if result and not result["complete"]:
+        notes.append("Some sellers had not answered after 30 s, so a few fares may be missing")
+    if live and not legs:
+        notes.append(_unpriced(query))
+    elif live and not every and not pause:
+        notes.append(_why_some(meta_error or google_failed, reference=google_failed))
+    return Found(join(fares), shared, reference, result["matrix"] if result else [], cost, every, pause, notes,
+                 google_error if not fares else None)
+
+
+def multi_city(legs, adults, cabin, max_stops, codes, hours):
+    """A multi-city trip, which only the metasearch prices as one. Its error comes back in error."""
+    result, cost, error, pause = LIVE.submit(_live, legs, adults, cabin, False).result()
+    if error:
+        return Found(cost=cost, error=error)
+    fares = _offers((result or {"offers": []})["offers"], max_stops, codes, hours, None)
+    if result is not None and not fares:
+        empty = search.NoFlights(f"No seller has this multi-city trip ({cost} search spent)", "date") \
+            if not result["offers"] else search.FilteredOut("max_stops, airlines or departure_window leave no itinerary")
+        return Found(cost=cost, error=empty)
+    notes = []
+    if result and not result["complete"]:
+        notes.append("Some sellers had not answered after 30 s, so a few fares may be missing")
+    if result is None:
+        notes.append("The sellers that price a multi-city trip as one are paused: search again after all_sellers_in, "
+                     "or each leg on its own, on separate tickets")
+    return Found(fares, matrix=result["matrix"] if result else [], cost=cost, every=result is not None, pause=pause,
+                 notes=notes)
+
+
+def dates(query, days, trip_days, adults, max_stops, live):
+    """Google's sweep of the range, then its best dates confirmed live on every seller. live=False sweeps alone."""
+    sweep, missing = search.dates(query, days, trip_days)
+    trip = _trip(query) if live and sweep else None
+    out = Dates(sweep, missing)
+    if trip:
+        out.lowest, out.cost, out.every, out.pause, error = LIVE.submit(_confirm, trip, sweep, adults, max_stops).result()
+        if error:
+            _log(error)
+        if not out.every and not out.pause:
+            out.note = _why_some(error)
+    elif live and sweep:
+        out.note = _unpriced(query)
+    elif live and not missing:
+        out.note = ("Every page loaded and none had fares for these dates, so no seller was searched live: "
+                    "search_flights on a date asks every seller")
+    return out
+
+
+def _confirm(trip, sweep, adults, max_stops):
+    """The live lowest fare on the sweep's cheapest dates and on the departures other users found cheapest, whatever
+    their stay, searched one at a time on this thread with the sweep's return: ({day: offer}, cost, every date
+    searched, seconds until every seller is back, the error that stopped it). A stored price only picks a date: a date
+    whose live search does not beat the sweep keeps the sweep's."""
+    origin, destination = trip[0][0], trip[0][1]
+    backs = {day: back for day, back, _ in sweep}
+    candidates = [day for day, _, _ in sorted(sweep, key=lambda d: d[2])][:GOOGLE_TOP]
+    try:
+        stored = metasearch.cheapflights(origin, destination, len(trip) == 2, min(backs), max(backs),
+                                         GOOGLE_TOP + STORED_TOP)
+    except metasearch.MetasearchError:
+        stored = []
+    for _, day in sorted((price, day) for day, _, price in stored if day in backs):
+        if len(candidates) < GOOGLE_TOP + STORED_TOP and day not in candidates:
+            candidates.append(day)
+    lowest, cost = {}, 0
+    for day in candidates:
+        legs = [(origin, destination, day)] + ([(destination, origin, backs[day])] if backs[day] else [])
+        result, spent, error, pause = _live(legs, adults, "ECONOMY", bool(backs[day]))
+        cost += spent
+        if error or pause != 0:
+            return lowest, cost, False, pause, error
+        kept = [o for o in result["offers"] if keeps(o, max_stops, set(), None, None)]
+        if kept:
+            lowest[day] = min(kept, key=lambda o: o.price)
+    return lowest, cost, True, 0, None

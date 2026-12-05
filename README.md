@@ -16,28 +16,26 @@ Ask a new agent session for flights in plain words: the `flights` MCP searches t
 
 Or search from any terminal:
 
-    flights search EZE JFK 2026-12-10    flights on a date, with an optional return date
-    flights dates EZE JFK START END      lowest price per departure date, with an optional trip length
-    flights airports QUERY               airports by code, city or name
-    flights meta EZE JFK 2026-12-10      every seller's fares on the metasearch (spends 1 search)
-    flights meta-dates EZE JFK           lowest fares the metasearch saw, per month or per day (free)
-    flights update                       install the latest release (see Update)
-    flights rollback                     back to the previous version
-    flights --help                       every command
+    flights search ORIGIN DESTINATION DATE [RETURN]    flights on a date, or a round trip
+    flights dates ORIGIN DESTINATION START END [DAYS]  lowest price per departure date, for a stay of DAYS
+    flights airports QUERY                             airports by code, city or name
+    flights update                                     install the latest release (see Update)
+    flights rollback                                   back to the previous version
+    flights --help                                     every command
 
 Each search command takes `--json`, which prints what the agent gets.
 
 ## Tools
 
-- `search_flights`: flights on a date, or round trips, cheapest first, with bags, layovers (overnight, airport changes) and self-transfers.
-- `cheapest_dates`: the lowest fare per departure date, up to 93 dates.
+- `search_flights`: flights on a date, a round trip or a multi-city trip, from Google Flights and the metasearch in one list. Each itinerary shows once, at its lowest fare, with where to buy it, bags and fees, layovers, separate tickets and a summary per airline and stops.
+- `cheapest_dates`: the lowest fare for each departure date in a range of up to 93 days, with live fares from every seller on the 5 most promising dates.
 - `find_airports`: airports by code, city (Spanish names too) or name; a city code lists all its airports.
-- `metasearch_flights`: every seller's live fares for one trip (one way, round trip or multi-city), with one price per itinerary from its cheapest seller, bag, change and refund fees, and a summary per airline and stops. Each call spends 1 search, counted across every session on this machine's IP, and the reply warns to ask first when another one could get the IP blocked.
-- `metasearch_dates`: the lowest fares the metasearch saw, per month or per day, for free.
+
+The metasearch prices in USD, from one airport or city to another. Outside that, or when it does not answer, results come from Google Flights alone and say so.
 
 ## Links
 
-Results carry short links, `http://127.0.0.1:18375/<id>`, because the agent sometimes changed the 300-character booking URLs when it copied them. Each id is a hash of its URL, so it opens only that page. Metasearch results add `site`, the domain you will pay on.
+Results carry short links, `http://127.0.0.1:18375/<id>`, because the agent sometimes changed the 300-character booking URLs when it copied them. Each id is a hash of its URL, so it opens only that page. Each result names its `seller` and `site`, the domain you will pay on; a Google Flights fare has no seller, and its link opens the page that lists where to buy.
 
 `flights links` serves the redirects on 127.0.0.1 only, as a user service the installer keeps running. Links never expire, though the fare behind one can sell out.
 
@@ -71,21 +69,22 @@ Conventions:
 
 Commands:
 
-    flights mcp                          the MCP server over stdio
-    flights links                        the link server, which runs as a service of the user (see Links)
-    flights update --from PATH           build and install a checkout to try it
-    flights build                        rebuild both images after changing the code
-    flights test                         offline tests inside the image, the launcher on bash 3.2, --from with git
-    flights selftest [--no-filters]      live check: searches, filters, MCP and its schemas, network blocking, cleanup
-    flights audit [filters]              live data checks against Google: pair prices, dates, a burst, the filters
-    flights image                        tag of the core image, which follows its code
-    flights images                       tags of both images
+    flights mcp                                    the MCP server over stdio
+    flights links                                  the link server, which runs as a service of the user (see Links)
+    flights meta ORIGIN DESTINATION DATE [RETURN]  the metasearch alone for one trip (spends 1 search)
+    flights update --from PATH                     build and install a checkout to try it
+    flights build                                  rebuild both images after changing the code
+    flights test                                   offline tests inside the image, the launcher on bash 3.2, --from with git
+    flights selftest [--no-filters]                live check: searches, filters, MCP and its schemas, network blocking, cleanup; spends about 10 metasearch searches, 7 without the filters
+    flights audit [filters]                        live data checks against Google: pair prices, dates, a burst, the filters
+    flights image                                  tag of the core image, which follows its code
+    flights images                                 tags of both images
 
 To work on a clone, which needs git too, run its `./install.sh`: it builds both images and installs the checkout as a stable version. `flights update --from .` installs a checkout to try a branch: each try replaces the last one, and rollback returns to the version you were on before trying.
 
 ### Tests
 
-`flights test` runs offline. A few `ds:1` rows written by hand pin the decode: the pair price, the operator, the bags, the airport change, `overnight`, `self_transfer` and `price_reference`; metasearch answers written by hand pin its flow, its decoder, blocks, the cache and the budget. The output of the 5 tools and every error kind are checked against the published schemas, which `flights selftest` also does with live replies.
+`flights test` runs offline. A few `ds:1` rows written by hand pin the decode: the pair price, the operator, the bags, the airport change, `overnight`, `self_transfer` and `price_reference`; metasearch answers written by hand pin its flow, its decoder, blocks, the cache and the budget. The output of the 3 tools and every error kind are checked against the published schemas, which `flights selftest` also does with live replies.
 
 Every PR runs `flights test` on GitHub Actions, and main only takes changes through a PR that passed it. The repository admin can bypass this.
 

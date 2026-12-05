@@ -39,6 +39,10 @@ class BudgetLogTest(unittest.TestCase):
             "2026-11-10T12:00:00Z block 2001:db8::1 flights-42-7\n",
         )
 
+    def test_a_spend_whose_ip_the_proxy_could_not_measure_is_kept_as_unknown(self):
+        self.split("BUDGET spend unknown\n", "BUDGET spend Unknown\n")
+        self.assertEqual(self.written(), "2026-11-10T12:00:00Z spend unknown flights-42-7\n")
+
     def test_a_graphql_line_is_kept_like_a_spend(self):
         self.split("BUDGET graphql 203.0.113.9\n")
         self.assertEqual(self.written(), "2026-11-10T12:00:00Z graphql 203.0.113.9 flights-42-7\n")

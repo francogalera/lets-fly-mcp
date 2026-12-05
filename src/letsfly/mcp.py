@@ -31,15 +31,21 @@ class Range:
     le: int | None = None
 
 
+def replies(fn):
+    """fn answering as a tool does, registered or not: an error comes back as an object instead of an exception."""
+    @functools.wraps(fn)
+    def call(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001 - the agent gets the error as an object instead of an exception
+            return errors.result(e)
+    return call
+
+
 def tool(name=None, cost=None):
     """Registers fn as a tool; cost (a key of COSTS) adds its line to the description."""
     def register(fn):
-        @functools.wraps(fn)
-        def call(*args, **kwargs):
-            try:
-                return fn(*args, **kwargs)
-            except Exception as e:  # noqa: BLE001 - the agent gets the error as an object instead of an exception
-                return errors.result(e)
+        call = replies(fn)
         description = (inspect.getdoc(fn) or "") + (f"\n{COSTS[cost]}" if cost else "")
         _tools[name or fn.__name__] = (call, _input_schema(fn), _output_schema(fn), description)
         return call

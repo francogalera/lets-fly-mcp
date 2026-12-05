@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import sys
+import threading
 import unicodedata
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -68,21 +69,40 @@ class Search(Base):
     def test_key_has_one_leg_per_direction_without_leading_zeros(self):
         self.assertEqual(metasearch.key(TRIP), "EZE-MAD.14-4-2027.MAD-EZE.28-4-2027")
 
-    def test_it_polls_meta_every_3_s_until_final_then_pulls_once(self):
+    def test_it_polls_meta_every_half_second_until_final_then_pulls_once(self):
         result, cost = metasearch.search(TRIP, 1, "ECONOMY")
         self.assertEqual((cost, result["complete"]), (1, True))
         self.assertEqual(self.paths(), ["/graphql-cdn", "/flights/search"] + ["/flights/pull/s1/meta"] * 3
                          + ["/flights/rpull/s1"])
-        self.assertEqual(self.slept, [3, 3, 3])
+        self.assertEqual(self.slept, [0.5, 0.5, 0.5])
         self.assertEqual(self.session.calls[-1][1], {"v": "final"})
         self.assertEqual(self.searched(), {"s": "EZE-MAD.14-4-2027.MAD-EZE.28-4-2027", "countryCode": "AR",
                                            "numAdults": 1, "currency": "USD"})
+
+    def test_a_slow_spend_note_does_not_hold_back_the_first_poll(self):
+        polled, seen = threading.Event(), []
+
+        class Polls(fake.Session):
+            def get(self, url, params=None, headers=None, timeout=None):
+                if url.endswith("/meta"):
+                    polled.set()
+                return super().get(url, params, headers, timeout)
+
+        def proxy(method, path):
+            if path == "/budget/spend":
+                seen.append(polled.wait(2))
+            return None
+        self.serve(Polls())
+        metasearch._proxy = proxy
+        metasearch.search(TRIP, 1, "ECONOMY")
+        self.assertEqual((seen, metasearch.spent()), ([True], True))
 
     def test_without_final_in_30_s_it_pulls_what_there_is_and_says_so(self):
         self.serve(fake.Session(versions=(4,)))
         result, _ = metasearch.search(TRIP, 1, "ECONOMY")
         self.assertFalse(result["complete"])
-        self.assertEqual(self.paths().count("/flights/pull/s1/meta"), 10)
+        self.assertEqual(self.paths().count("/flights/pull/s1/meta"), 60)
+        self.assertEqual(sum(self.slept), 30)
         self.assertEqual(len(result["offers"]), 3)
 
     def test_a_cabin_other_than_economy_goes_in_the_search(self):
@@ -305,58 +325,40 @@ class GraphQL(Base):
         self.assertEqual(path, "/graphql-cdn")
         return params["query"]
 
-    def test_the_calendar_gives_each_day_by_date_and_asks_for_the_month_without_zeros(self):
-        self.serve(fake.Session(graph={"calendarFlightPrices": [
-            {"price": 655, "calendardate": "2027-04-26", "isLowprice": False},
-            {"price": 550, "calendardate": "2027-04-11", "isLowprice": True}, {"price": None, "calendardate": "2027-04-12"}]}))
-        self.assertEqual(metasearch.calendar("EZE", "MAD", "2027-04", False),
-                         [("2027-04-11", 550, True), ("2027-04-26", 655, False)])
-        query = self.query()
-        self.assertIn('month: "4"', query)
-        self.assertIn('triptype: "oneway"', query)
-        self.assertNotIn("outbound", query)
-
-    def test_a_hostile_calendar_day_is_dropped(self):
-        self.serve(fake.Session(graph={"calendarFlightPrices": [
-            {"price": 550, "calendardate": "2027-04-11\x1b[2J"}, {"price": 600, "calendardate": "2027-04-12"}]}))
-        self.assertEqual(metasearch.calendar("EZE", "MAD", "2027-04", False), [("2027-04-12", 600, False)])
-
-    def test_the_calendar_with_an_outbound_gives_the_returns_for_it(self):
-        self.serve(fake.Session(graph={"calendarFlightPrices": [{"price": 929, "calendardate": "2027-06-23"}]}))
-        self.assertEqual(metasearch.calendar("BUE", "MAD", "2027-06", True, "2027-06-09"), [("2027-06-23", 929, False)])
-        self.assertIn('triptype: "roundtrip", currency: "USD", outbound: "2027-06-09"', self.query())
-
-    def test_months_come_in_order_and_one_way_says_so(self):
-        self.serve(fake.Session(graph={"cheapFlightsMonthsFeed": [{"minprice": 804, "month": 2, "year": 2027},
-                                                                  {"minprice": 845, "month": 11, "year": 2026}]}))
-        self.assertEqual(metasearch.months("BUE", "MAD", True), [("2026-11", 845), ("2027-02", 804)])
+    def test_stored_trips_come_with_their_dates_and_one_way_says_so(self):
+        self.serve(fake.Session(graph={"cheapflights": [
+            {"outbound": "2027-04-11", "inbound": "2027-04-25", "price": 550.004},
+            {"outbound": "2027-04-12\x1b[2J", "inbound": None, "price": 500}, {"outbound": "2027-04-13", "price": None}]}))
+        self.assertEqual(metasearch.cheapflights("BUE", "MAD", True, "2027-04-01", "2027-04-30", 5), [("2027-04-11", "2027-04-25", 550.0)])
         self.assertNotIn("oneWay", self.query())
-        metasearch.months("BUE", "MAD", False)
+        self.assertIn('dateStart: "2027-04-01", dateEnd: "2027-04-30", limit: 5', self.query())
+        metasearch.cheapflights("BUE", "MAD", False, "2027-04-01", "2027-04-30", 5)
         self.assertIn("oneWay: true", self.query())
 
     def test_graphql_goes_by_get_with_the_device_header_and_costs_no_search(self):
-        metasearch.months("BUE", "MAD", True)
+        metasearch.cheapflights("BUE", "MAD", True, "2027-04-01", "2027-04-30", 5)
         self.assertEqual(metasearch.budget()["used_last_hour"], 0)
-        self.assertTrue(self.query().startswith("query { r: cheapFlightsMonthsFeed("))
+        self.assertTrue(self.query().startswith("query { r: cheapflights("))
+        self.assertEqual(self.session.sent[-1][0], {"device": "desktop"})
 
     def test_a_refused_or_unreadable_query_is_metasearch_page(self):
         refused = fake.Response({"errors": [{"message": "Cannot query field"}]}, status=400)
         for answer in (refused, fake.Response({"data": None, "errors": [{"message": "x"}]}), fake.Response({"data": {}})):
             with self.subTest(answer.text):
-                self.serve(fake.Session(graph={"cheapFlightsMonthsFeed": answer}))
+                self.serve(fake.Session(graph={"cheapflights": answer}))
                 with self.assertRaises(metasearch.MetasearchUnreadable):
-                    metasearch.months("BUE", "MAD", True)
+                    metasearch.cheapflights("BUE", "MAD", True, "2027-04-01", "2027-04-30", 5)
 
-    def test_after_a_block_the_dates_ask_nothing_either(self):
+    def test_after_a_block_the_stored_trips_ask_nothing_either(self):
         metasearch._blocked[0] = NOW
         with self.assertRaises(metasearch.MetasearchBlocked):
-            metasearch.months("BUE", "MAD", True)
+            metasearch.cheapflights("BUE", "MAD", True, "2027-04-01", "2027-04-30", 5)
         self.assertEqual(self.session.calls, [])
 
 
 class FlightsTool(Base):
     def run_tool(self, **arguments):
-        return tools.metasearch_flights(**({"origin": "EZE", "destination": "MAD", "date": "2027-04-14",
+        return tools.meta_flights(**({"origin": "EZE", "destination": "MAD", "date": "2027-04-14",
                                             "return_date": "2027-04-28"} | arguments))
 
     def test_rows_go_by_price_with_one_seller_bags_fees_and_links(self):
@@ -482,9 +484,9 @@ class FlightsTool(Base):
     def test_two_codes_of_one_city_are_refused_before_any_search(self):
         for origin, destination in (("BUE", "AEP"), ("EZE", "AEP"), ("NYC", "JFK"), ("JFK", "EWR")):
             with self.subTest(f"{origin}-{destination}"):
-                error = tools.metasearch_flights(origin, destination, "2027-04-14")["error"]
+                error = tools.meta_flights(origin, destination, "2027-04-14")["error"]
                 self.assertEqual((error["type"], error["param"]), ("invalid_request", "destination"))
-        error = tools.metasearch_flights("EZE", "MAD", "2027-05-03", next_legs=[
+        error = tools.meta_flights("EZE", "MAD", "2027-05-03", next_legs=[
             {"origin": "MAD", "destination": "MAD", "date": "2027-05-10"}])["error"]
         self.assertEqual(error["param"], "next_legs")
         self.assertEqual(self.session.calls, [])
@@ -496,7 +498,7 @@ class FlightsTool(Base):
         self.assertEqual(self.run_tool()["price_reference"], {"from": "2026-09-01", "to": "2026-11-09", "days": 3,
                                                               "latest": 1000, "low": 900, "high": 1000})
         self.serve(fake.Session(result=fake.ONE_WAY, graph={"statsLast90": [{"avg_price": 90, "created": "2026-09-01"}]}))
-        out = tools.metasearch_flights("AEP", "MDZ", "2027-03-05")
+        out = tools.meta_flights("AEP", "MDZ", "2027-03-05")
         self.assertNotIn("price_reference", out)
         self.assertNotIn("statsLast90", self.session.calls[0][1]["query"])
 
@@ -507,7 +509,7 @@ class FlightsTool(Base):
         self.assertEqual(out["count"], 3)
 
     def test_a_city_code_and_a_multi_city_trip_go_in_the_key(self):
-        tools.metasearch_flights("BUE", "MAD", "2027-05-03", next_legs=[{"origin": "BCN", "destination": "BUE",
+        tools.meta_flights("BUE", "MAD", "2027-05-03", next_legs=[{"origin": "BCN", "destination": "BUE",
                                                                           "date": "2027-05-17"}])
         self.assertEqual(self.searched()["s"], "BUE-MAD.3-5-2027.BCN-BUE.17-5-2027")
 
@@ -539,7 +541,7 @@ class SharedBudget(Base):
     SPEND, READ, BLOCK = ("POST", "/budget/spend"), ("GET", "/budget"), ("POST", "/budget/block")
 
     def run_tool(self, **arguments):
-        return tools.metasearch_flights(**({"origin": "EZE", "destination": "MAD", "date": "2027-04-14",
+        return tools.meta_flights(**({"origin": "EZE", "destination": "MAD", "date": "2027-04-14",
                                             "return_date": "2027-04-28"} | arguments))
 
     def test_a_new_search_annotates_its_spend_once_and_the_budget_is_the_proxys_count(self):
@@ -629,7 +631,7 @@ class StreakBudget(Base):
 
     def test_the_dates_queries_are_annotated_too(self):
         self.serve(fake.Session(override={"/graphql-cdn": self.answer("MISS")}))
-        metasearch.months("BUE", "MAD", True)
+        metasearch.cheapflights("BUE", "MAD", True, "2027-04-01", "2027-04-30", 5)
         self.assertEqual(self.proxied, [("POST", "/budget/graphql")])
 
     def test_without_the_proxy_each_query_that_reached_the_api_ends_the_streak(self):
@@ -736,63 +738,14 @@ class SharedBudgetClient(unittest.TestCase):
                 self.assertIsNone(self.ask(status, body, fails)[0])
 
 
-CALENDAR = [{"price": 655, "calendardate": "2027-04-26", "isLowprice": False},
-            {"price": 550, "calendardate": "2027-04-11", "isLowprice": True}]
-MONTHS = [{"minprice": 804, "month": 2, "year": 2027}, {"minprice": 845, "month": 11, "year": 2026}]
-
-
-class DatesToolAndTerminal(Base):
-    def setUp(self):
-        super().setUp()
-        self.serve(fake.Session(graph={"calendarFlightPrices": CALENDAR, "cheapFlightsMonthsFeed": MONTHS}))
-
-    def test_without_a_month_it_gives_12_months_and_spends_nothing(self):
-        out = tools.metasearch_dates("BUE", "MAD")
-        self.assertEqual((out["kind"], out["prices"]), ("months", [{"month": "2026-11", "price": 845},
-                                                                    {"month": "2027-02", "price": 804}]))
-        self.assertEqual(out["seen"], tools.SEEN)
-        self.assertNotIn("cost", out)
-        self.assertEqual(metasearch.budget()["used_last_hour"], 0)
-        tools.metasearch_dates("BUE", "MAD", one_way=True)
-        self.assertIn("oneWay: true", self.session.calls[-1][1]["query"])
-
-    def test_a_month_gives_its_days_and_marks_the_cheapest(self):
-        out = tools.metasearch_dates("EZE", "MAD", month="2027-04", one_way=True)
-        self.assertEqual((out["kind"], out["prices"]), ("departures", [{"date": "2027-04-11", "price": 550, "low": True},
-                                                                        {"date": "2027-04-26", "price": 655}]))
-
-    def test_an_outbound_gives_the_returns_of_its_month_unless_another_is_named(self):
-        self.assertEqual(tools.metasearch_dates("BUE", "MAD", outbound="2027-04-14")["kind"], "returns")
-        self.assertIn('month: "4", triptype: "roundtrip", currency: "USD", outbound: "2027-04-14"',
-                      self.session.calls[-1][1]["query"])
-        tools.metasearch_dates("BUE", "MAD", month="2027-05", outbound="2027-04-14")
-        self.assertIn('month: "5"', self.session.calls[-1][1]["query"])
-
-    def test_wrong_input_is_refused_before_asking(self):
-        for arguments, kind, param in (({"month": "2027-4"}, "invalid_input", "month"),
-                                       ({"month": "2026-10"}, "invalid_request", "month"),
-                                       ({"destination": "EZE"}, "invalid_request", "destination"),
-                                       ({"outbound": "2027-04-14", "one_way": True}, "invalid_request", "outbound"),
-                                       ({"destination": "EZE,AEP"}, "invalid_input", "destination")):
-            with self.subTest(param):
-                error = tools.metasearch_dates(**({"origin": "BUE", "destination": "MAD"} | arguments))["error"]
-                self.assertEqual((error["type"], error["param"]), (kind, param))
-        self.assertEqual(self.session.calls, [])
-
-    def test_nothing_seen_says_so(self):
-        self.serve(fake.Session())
-        out = tools.metasearch_dates("BUE", "MAD", month="2027-04")
-        self.assertEqual((out["count"], out["note"]), (0, "The metasearch saw no fares for this route and period"))
-
+class Terminal(Base):
     def terminal(self, *argv):
         out = io.StringIO()
         with mock.patch.object(sys, "argv", ["flights", *argv]), contextlib.redirect_stdout(out):
             __main__.main()
         return out.getvalue()
 
-    def test_the_terminal_runs_both_and_says_what_a_search_cost(self):
-        printed = self.terminal("meta-dates", "BUE", "MAD", "--month", "2027-04").splitlines()
-        self.assertEqual(printed[:2], ["2027-04-11  USD 550  low", "2027-04-26  USD 655"])
+    def test_the_terminal_says_what_a_metasearch_search_cost(self):
         self.serve(fake.Session())
         self.proxy_says = {"/budget/spend": {"used_last_hour": 1}}
         printed = self.terminal("meta", "EZE", "MAD", "2027-04-14", "2027-04-28", "--limit", "1")

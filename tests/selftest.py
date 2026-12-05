@@ -164,34 +164,24 @@ def live_filters(mcp, schema):
     check("MCP: codeshares rows have the shape of flights rows", not found, "; ".join(found[:3]))
 
 
-def live_metasearch(mcp, schemas):
-    """One expensive search, the same one again from the cache, and the free dates."""
-    def call(name, arguments):
-        res = mcp.call("tools/call", {"name": name, "arguments": arguments})["result"]
-        return res, res.get("structuredContent") or json.loads(res["content"][0]["text"])
-
-    trip = {"origin": ROUTE[0], "destination": ROUTE[1], "date": DATE, "return_date": RETURN}
-    res, data = call("metasearch_flights", trip)
-    kind = data.get("error", {}).get("type")
-    if kind in LIMITS:
-        print(f"  skip MCP: metasearch_flights, {kind}: {problem(data)}", flush=True)
+def live_sellers(mcp, schema, trip, first):
+    """The round trip again: every seller had answered it, so the same trip within 15 minutes costs nothing."""
+    if first.get("sellers") != "all":
+        print(f"  skip MCP: every seller, this IP had some sellers only (all_sellers_in {first.get('all_sellers_in')})",
+              flush=True)
         return
-    rows = data.get("flights", [])
-    check("MCP: metasearch_flights round trip, with a seller per row, spending 1 search",
-          bool(rows) and all(r.get("seller") and "back" in r for r in rows) and data.get("cost") == 1
-          and data.get("budget", {}).get("used_last_hour", 0) >= 1 and data["budget"].get("shared") is True,
-          f"{len(rows)} options from USD {rows[0]['price']:.0f}, {rows[0]['seller']}" if rows else problem(data))
-    fits("metasearch_flights", schemas.get("metasearch_flights"), res)
-    linked = [r for r in rows if r.get("link")]
-    check("MCP: metasearch links open the site they name", bool(linked) and site_ok(linked[0]),
-          f"{linked[0].get('site')} {linked[0]['link']}" if linked else "no row with a link")
-    _, again = call("metasearch_flights", trip | {"max_stops": "ONE_STOP"})
-    check("MCP: metasearch_flights again within 15 minutes costs nothing", again.get("cost") == 0,
+    rows = first.get("flights", [])
+    sold = [r for r in rows if r.get("seller")]
+    check("MCP: search_flights joins every seller, spending 1 search", bool(sold) and first.get("cost") == 1,
+          f"{len(sold)} of {len(rows)} rows with a seller, cost {first.get('cost')}")
+    linked = [r for r in sold if r.get("link")]
+    check("MCP: a seller's link opens the site it names", bool(linked) and site_ok(linked[0]),
+          f"{linked[0].get('site')} {linked[0]['link']}" if linked else "no row with a seller's link")
+    res = mcp.call("tools/call", {"name": "search_flights", "arguments": trip | {"max_stops": "ONE_STOP"}})["result"]
+    again = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+    check("MCP: the same trip again within 15 minutes costs nothing", again.get("cost") == 0,
           f"cost {again.get('cost')}" if "cost" in again else problem(again))
-    res, data = call("metasearch_dates", {"origin": ROUTE[0], "destination": ROUTE[1]})
-    check("MCP: metasearch_dates per month, free", "prices" in data and "cost" not in data,
-          f"{data.get('count')} months" if "prices" in data else problem(data))
-    fits("metasearch_dates", schemas.get("metasearch_dates"), res)
+    fits("search_flights filtered after the search", schema, res)
 
 
 def google_honors_filters():
@@ -311,21 +301,23 @@ def main():
     try:
         mcp.start()
         schemas = {t["name"]: t.get("outputSchema") for t in mcp.call("tools/list")["result"]["tools"]}
-        need = {"search_flights", "cheapest_dates", "find_airports", "metasearch_flights", "metasearch_dates"}
-        check("MCP: clean output and the 5 tools", set(schemas) == need, ", ".join(sorted(schemas)))
-        res = mcp.call("tools/call", {"name": "search_flights", "arguments": {
-            "origin": ROUTE[0], "destination": ROUTE[1], "date": DATE, "return_date": RETURN}})["result"]
+        need = {"search_flights", "cheapest_dates", "find_airports"}
+        check("MCP: clean output and the 3 tools", set(schemas) == need, ", ".join(sorted(schemas)))
+        trip = {"origin": ROUTE[0], "destination": ROUTE[1], "date": DATE, "return_date": RETURN}
+        res = mcp.call("tools/call", {"name": "search_flights", "arguments": trip})["result"]
         text = res["content"][0]["text"]
         data = res.get("structuredContent") or json.loads(text)
-        rows = data.get("flights", [])
-        check("MCP: search_flights round trip, links on the first 2 rows",
-              bool(rows) and all("back" in r for r in rows) and [i for i, r in enumerate(rows) if r.get("link")] == [0, 1],
+        rows, first = data.get("flights", []), data
+        check("MCP: search_flights round trip, one list with seller and site, links on the first 2 rows",
+              bool(rows) and all("back" in r and {"seller", "site"} <= r.keys() for r in rows)
+              and all(r.get("link") for r in rows[:2]),
               f"{len(rows)} options, from USD {rows[0]['price']:.0f}" if rows else problem(data))
         check("MCP: search_flights with layovers and operator per direction",
               bool(rows) and all({"layovers", "operated_by"} <= r[d].keys() for r in rows for d in ("out", "back")))
+        google = next((r for r in rows if r.get("site") == "google.com" and r.get("link")), None)
         check("MCP: booking links are short and the link server redirects them to Google",
-              bool(rows) and page_ok(rows[0].get("link")), (rows[0].get("link") or "no link") if rows else "no results")
-        check("MCP: short reply (under 4000 characters)", len(text) < 4000, f"{len(text)} characters")
+              google is None or page_ok(google["link"]), google["link"] if google else "no Google row with a link")
+        check("MCP: short reply (under 4500 characters)", len(text) < 4500, f"{len(text)} characters")
         fits("search_flights", schemas.get("search_flights"), res)
         if FILTERS:
             live_filters(mcp, schemas.get("search_flights"))
@@ -335,7 +327,7 @@ def main():
         check("MCP: cheapest_dates", bool(data.get("dates")), f"{len(data.get('dates', []))} dates" if data.get("dates")
               else problem(data))
         fits("cheapest_dates", schemas.get("cheapest_dates"), res)
-        live_metasearch(mcp, schemas)
+        live_sellers(mcp, schemas.get("search_flights"), trip, first)
         verdict = probe_network(mcp.p.pid)
         check("network: google passes, example.com 403, no direct connection, no DNS, no UDP 53",
               verdict == "200 403 no network no dns no udp53", verdict or "could not find the session network")

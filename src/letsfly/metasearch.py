@@ -24,8 +24,8 @@ WEB = "https://www.turismocity.com.ar"
 PROFILE = "safari2601"
 TIMEOUT = 60
 PAGE_TIMEOUT = 5
-EVERY = 3  # the web polls meta every 0.5 s
-POLLS = 10  # 30 s: final came within 21 s in every search of the spike
+EVERY = 0.5
+POLLS = 60
 CACHE_FOR = timedelta(minutes=15)
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 SAFE_STREAK = 240
@@ -86,6 +86,14 @@ class MetasearchBlocked(MetasearchError):
     kind = "metasearch_blocked"
 
 
+class Paused(Exception):
+    """A new search would need the user's go-ahead: seconds until it does not, None while the IP may be blocked."""
+
+    def __init__(self, seconds):
+        super().__init__(seconds)
+        self.seconds = seconds
+
+
 class MetasearchChallenge(MetasearchError):
     """Cloudflare asked for a browser check."""
     kind = "metasearch_challenge"
@@ -128,33 +136,43 @@ def key(legs):
     return ".".join(f"{o}-{d}.{int(day[8:])}-{int(day[5:7])}-{day[:4]}" for o, d, day in legs)
 
 
-def search(legs, adults, cabin, round_trip=False):
+def search(legs, adults, cabin, round_trip=False, until_paused=False):
     """The result and its cost: 0 when the same search ran in the last CACHE_FOR, else 1. complete: meta reached final
     within POLLS. history: a round trip's 90-day average fare by day, or None. An empty result is not kept: the
-    metasearch sometimes answers empty for minutes."""
+    metasearch sometimes answers empty for minutes. until_paused: a new search raises Paused while the budget asks
+    for a go-ahead; the cache still answers."""
     k = (key(legs), adults, cabin)
     vars(_local).pop("spend", None)
     with _searching:
         hit = _cache.get(k)
         if hit and models.now() - hit[0] < CACHE_FOR:
             return hit[1], 0
+        if until_paused and (pause := paused()) != 0:  # under the lock, so a parallel call sees this one's spend
+            raise Paused(pause)
         history = _page(legs, round_trip)
         params = {"s": k[0], "countryCode": "AR", "numAdults": adults, "currency": "USD"}
         if cabin != "ECONOMY":
             params["cabinClass"] = CABINS[cabin]
         started = _get("/flights/search", params)
         _spent.append(models.now())
-        _local.spend = (_proxy("POST", "/budget/spend"), models.now())
-        sid = started.get("searchId") if isinstance(started, dict) else None
-        if not sid:
-            raise MetasearchUnreadable("The search started without an id")
-        final = False
-        for _ in range(POLLS):
-            sleep(EVERY)
-            if (_get(f"/flights/pull/{sid}/meta", {"rand": random.random()}) or {}).get("version") == "final":
-                final = True
-                break
-        body = unpack(_get(f"/flights/rpull/{sid}", {"v": "final"}))
+        # The spend goes to the proxy while the polls run: a slow proxy must not hold back the search
+        noted, at = [], models.now()
+        note = threading.Thread(target=lambda: noted.append(_proxy("POST", "/budget/spend")), daemon=True)
+        note.start()
+        try:
+            sid = started.get("searchId") if isinstance(started, dict) else None
+            if not sid:
+                raise MetasearchUnreadable("The search started without an id")
+            final = False
+            for _ in range(POLLS):
+                sleep(EVERY)
+                if (_get(f"/flights/pull/{sid}/meta", {"rand": random.random()}) or {}).get("version") == "final":
+                    final = True
+                    break
+            body = unpack(_get(f"/flights/rpull/{sid}", {"v": "final"}))
+        finally:
+            note.join()
+            _local.spend = (noted[0] if noted else None, at)
         result = {"offers": offers(body), "matrix": body.get("matrix") or [], "complete": final, "history": history}
         if result["offers"]:
             _cache[k] = (models.now(), result)
@@ -200,6 +218,20 @@ def spent():
 def budget():
     """The IP's streak and block across sessions, from the proxy, with a warning when either calls for asking the user
     first; without the proxy, this session's own. Takes the reply search() kept, else asks the proxy once."""
+    return _budget()[0]
+
+
+def paused():
+    """Seconds until a search needs no go-ahead: 0 now, None while the IP may be blocked. Asks the proxy now: a reply
+    an earlier search kept on this thread is older."""
+    vars(_local).pop("spend", None)
+    out, streak = _budget()
+    if "blocked_at" in out:
+        return None
+    return streak.get("streak_resets_in", RESET) if out["streak_seconds"] >= SAFE_STREAK else 0
+
+
+def _budget():
     kept = vars(_local).pop("spend", None)
     reply = kept[0] if kept else _proxy("GET", "/budget")
     if reply:
@@ -227,7 +259,7 @@ def budget():
         out["warning"] = (f"{whose} has searched the metasearch for {out['streak_seconds']} s in a row, and another "
                           "search may get the IP blocked for hours; the streak ends after "
                           f"{streak['streak_resets_in']} s with no search. Ask the user before another one")
-    return out
+    return out, streak
 
 
 def _streak(now):
@@ -247,25 +279,16 @@ def _streak(now):
             "streak_resets_in": int(RESET - (now - last).total_seconds())}
 
 
-def calendar(origin, destination, month, round_trip, outbound=None):
-    """Lowest fare seen per day of month (YYYY-MM): departures, or with outbound the returns for that departure, as
-    (YYYY-MM-DD, price, low) by date; low is the metasearch's mark for the cheapest days. Free: GraphQL."""
-    year, number = month.split("-")
-    extra = f', outbound: "{outbound}"' if outbound else ""
-    rows = _graph(f'calendarFlightPrices(iso: "AR", departure: "{origin}", arrival: "{destination}", year: "{year}", '
-                  f'month: "{int(number)}", triptype: "{"roundtrip" if round_trip else "oneway"}", currency: "USD"'
-                  f'{extra}) {{ price calendardate isLowprice }}')
-    return sorted((r["calendardate"], round(r["price"], 2), bool(r.get("isLowprice"))) for r in rows
-                  if _amount(r.get("price")) and DAY.fullmatch(str(r.get("calendardate"))))
-
-
-def months(origin, destination, round_trip):
-    """Lowest fare seen per month for the next 12, as (YYYY-MM, price) by month. Free: GraphQL."""
+def cheapflights(origin, destination, round_trip, start, end, limit):
+    """The trips other users found cheapest leaving from start to end (YYYY-MM-DD), up to limit, cheapest first, as
+    (outbound, inbound or None, price): stored prices with no date of when, only candidates for a live search. Free:
+    GraphQL."""
     one_way = "" if round_trip else ", oneWay: true"
-    rows = _graph(f'cheapFlightsMonthsFeed(iso: "AR", currency: "USD", departureIata: "{origin}", arrivalIata: '
-                  f'"{destination}"{one_way}, version: "V2") {{ minprice month year }}')
-    return sorted((f"{r['year']:04d}-{r['month']:02d}", round(r["minprice"], 2)) for r in rows
-                  if _amount(r.get("minprice")) and r.get("year") and r.get("month"))
+    rows = _graph(f'cheapflights(iso: "AR", currency: "USD", departureIata: "{origin}", arrivalIata: "{destination}", '
+                  f'dateStart: "{start}", dateEnd: "{end}", limit: {int(limit)}{one_way}) {{ outbound inbound price }}')
+    return [(r["outbound"], r.get("inbound") or None, round(r["price"], 2)) for r in rows
+            if _amount(r.get("price")) and DAY.fullmatch(str(r.get("outbound")))
+            and (not r.get("inbound") or DAY.fullmatch(str(r["inbound"])))]
 
 
 def _graph(field):

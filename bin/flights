@@ -34,11 +34,10 @@ usage() {
   cat <<'USAGE'
 usage: flights COMMAND [ARGS]
 
-  search ORIGIN DESTINATION DATE [RETURN]      flights on one date, cheapest first
+  search ORIGIN DESTINATION DATE [RETURN]      flights on one date from every seller, cheapest first
   dates ORIGIN DESTINATION START END [DAYS]    lowest price per departure date
   airports QUERY                               airports by code, city or name
-  meta ORIGIN DESTINATION DATE [RETURN]        every seller's fares on the metasearch (spends 1 search)
-  meta-dates ORIGIN DESTINATION [--month M]    lowest fares the metasearch saw, per month or day (free)
+  meta ORIGIN DESTINATION DATE [RETURN]        development: the metasearch alone for one trip (spends 1 search)
   audit [filters]                              live data checks: pair prices, dates, a burst, the filters
   mcp                                          the MCP server over stdio, for the flights agent
   links                                        the link server, which runs as a service of the user
@@ -50,7 +49,7 @@ usage: flights COMMAND [ARGS]
   test                                         offline tests in the image, this script on bash 3.2, --from with git
   selftest [--no-filters]                      live check: searches, filters, MCP, network blocking, cleanup
 
-search, dates, airports, meta and meta-dates take --json (the reply as the agent gets it); COMMAND --help shows the rest.
+search, dates, airports and meta take --json (the reply as the agent gets it); COMMAND --help shows the rest.
 USAGE
 }
 
