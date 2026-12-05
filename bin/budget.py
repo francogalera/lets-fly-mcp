@@ -19,10 +19,13 @@ def budget_line(line, session, now):
     fields = line[:-1].split(" ") if line.endswith("\n") else line.split(" ")
     if len(fields) != 3 or fields[0] != "BUDGET" or fields[1] not in KINDS:
         return None
-    try:
-        ip = ipaddress.ip_address(fields[2])
-    except ValueError:
-        return None
+    if fields[2] == "unknown":  # the proxy could not measure its IP: the line still counts
+        ip = fields[2]
+    else:
+        try:
+            ip = ipaddress.ip_address(fields[2])
+        except ValueError:
+            return None
     return f"{time.strftime(STAMP, time.gmtime(now))} {fields[1]} {ip} {session}\n"
 
 

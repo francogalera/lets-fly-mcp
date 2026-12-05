@@ -30,6 +30,7 @@ budget_lock = threading.Lock()
 clock = time.time
 own = []
 measured = [None, 0.0]
+failed = [0.0]  # when the last trace failed: a failing trace waits its timeout, so it is not tried again for TRACE_TTL
 
 
 def log(verdict, target):
@@ -52,14 +53,14 @@ def trace():
         for line in fetch_trace().splitlines():
             if line.startswith("ip="):
                 return str(ipaddress.ip_address(line[3:].strip()))
-    except Exception:  # noqa: BLE001 - any failure is a failed trace
-        pass
+    except Exception as e:  # noqa: BLE001 - any failure is a failed trace
+        log("ERROR", f"trace:{type(e).__name__}")
     return None
 
 
-def file_lines(ip):
-    """The (time, kind) of other sessions' lines for this IP: our own count from memory, and a last line with no
-    newline is still being written."""
+def file_lines(ip, now):
+    """The (time, kind) of other sessions' lines for this IP or of an unknown one: our own count from memory, and a
+    last line with no newline is still being written."""
     try:
         with open(BUDGET_FILE, encoding="utf-8", errors="replace") as f:
             lines = f.read().split("\n")[:-1]
@@ -72,17 +73,23 @@ def file_lines(ip):
             continue
         try:
             t = calendar.timegm(time.strptime(m[1], STAMP))
-            if str(ipaddress.ip_address(m[3])) == ip:
+            if m[3] == "unknown" and known(m[2], t, now) or m[3] != "unknown" and str(ipaddress.ip_address(m[3])) == ip:
                 found.append((t, m[2]))
         except ValueError:
             continue
     return found
 
 
+def known(kind, t, now):
+    """Whether a line with an unknown IP counts for this one: a spend always, a block for an hour, as it may be
+    another exit's."""
+    return kind != "block" or t > now - HOUR
+
+
 def status(ip, now):
     """The reply body for this IP: its spends in the last hour, its running streak, and its latest block unless a spend
     came after it."""
-    lines = file_lines(ip) + [(t, kind) for t, kind, i in own if i == ip]
+    lines = file_lines(ip, now) + [(t, kind) for t, kind, i in own if i == ip or i == "unknown" and known(kind, t, now)]
     spends = [t for t, kind in lines if kind == "spend"]
     body = {"used_last_hour": sum(1 for t in spends if t > now - HOUR)}
     first, last = streak(lines, now)
@@ -119,11 +126,19 @@ def budget(kind):
             if len(recent) >= PER_HOUR or recent and max(recent) > now - 1:
                 return "429 Too Many Requests", {"error": "too many annotations"}
         ip = measured[0] if not kind and measured[0] and now - measured[1] < TRACE_TTL else None
-        if not ip:
+        if not ip and now - failed[0] >= TRACE_TTL:
             ip = trace()
-            if not ip:
+            if ip:
+                measured[:] = [ip, now]
+            else:
+                failed[0] = now
+        if not ip:
+            if kind:  # an annotation is never lost: the IP measured within TRACE_TTL, else unknown
+                ip = measured[0] if measured[0] and now - measured[1] < TRACE_TTL else "unknown"
+            elif measured[0]:
+                ip = measured[0]
+            else:
                 return "502 Bad Gateway", {"error": "trace failed"}
-            measured[:] = [ip, now]
         if kind:
             own.append((now, kind, ip))
             with lock:

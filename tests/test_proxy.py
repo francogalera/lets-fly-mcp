@@ -144,12 +144,21 @@ class ProxyRoutes(Base):
             logged.append(out.getvalue().split(" ")[2])
         self.assertEqual(logged, ["evil\\x0ax:443", "evil\\x5cx0ax:443"])
 
-    def test_failed_trace_is_502_and_annotates_nothing(self):
-        self.ip = None
+    def test_a_failed_trace_still_annotates_with_the_last_ip_measured_and_logs_why(self):
+        self.call("GET", "/budget")
+        self.now, self.ip = NOW + 30, None
         first, body, out = self.call("POST", "/budget/spend")
-        self.assertEqual((first, out), ("HTTP/1.1 502 Bad Gateway", ["TRACE meta.example:443 flights-1-1"]))
-        self.ip = IP
-        self.assertEqual(self.call("GET", "/budget")[1], {"used_last_hour": 0})
+        self.assertEqual((first, body.get("used_last_hour")), ("HTTP/1.1 200 OK", 1))
+        self.assertEqual(out, ["TRACE meta.example:443 flights-1-1", "ERROR trace:OSError flights-1-1", "spend 203.0.113.7"])
+
+    def test_a_failed_trace_with_no_ip_yet_annotates_unknown_counted_against_the_ip(self):
+        self.ip = None
+        first, _, out = self.call("POST", "/budget/spend")
+        self.assertEqual((first, out[-1]), ("HTTP/1.1 200 OK", "spend unknown"))
+        self.assertEqual(self.call("GET", "/budget")[0], "HTTP/1.1 502 Bad Gateway")
+        self.write("2026-11-10T12:00:00Z spend unknown flights-2-2")
+        self.ip, self.now = IP, NOW + 60
+        self.assertEqual(self.counted("GET", "/budget"), {"used_last_hour": 2})
 
     def test_one_annotation_per_second_per_kind(self):
         self.call("POST", "/budget/spend")
@@ -255,6 +264,28 @@ class ProxyCount(Base):
         self.assertEqual((self.call("GET", "/budget")[1], self.traces), ({"used_last_hour": 0}, 1))
         self.now = NOW + 60
         self.assertEqual((self.call("GET", "/budget")[1], self.traces), ({"used_last_hour": 1}, 2))
+
+    def test_a_failed_trace_is_not_tried_again_for_60_seconds(self):
+        self.call("GET", "/budget")
+        self.now, self.ip = NOW + 30, None
+        self.call("POST", "/budget/spend")
+        self.now = NOW + 59
+        first, _, out = self.call("POST", "/budget/spend")
+        self.assertEqual((first, out, self.traces), ("HTTP/1.1 200 OK", ["spend 203.0.113.7"], 2))
+        self.now = NOW + 90
+        self.call("POST", "/budget/spend")
+        self.assertEqual(self.traces, 3)
+
+    def test_a_failed_trace_annotates_unknown_once_the_ip_measured_is_old(self):
+        self.call("GET", "/budget")
+        self.now, self.ip = NOW + 3000, None
+        self.assertEqual(self.call("POST", "/budget/spend")[2][-1], "spend unknown")
+
+    def test_an_unknown_block_counts_for_any_ip_one_hour(self):
+        self.write("2026-11-10T11:30:00Z block unknown flights-2-2", "2026-11-10T09:00:00Z block unknown flights-3-3")
+        self.assertEqual(self.counted("GET", "/budget"), {"used_last_hour": 0, "blocked_at": "2026-11-10T11:30:00Z"})
+        self.now = NOW + 1800
+        self.assertEqual(self.counted("GET", "/budget"), {"used_last_hour": 0})
 
     def test_post_always_traces(self):
         self.call("GET", "/budget")
