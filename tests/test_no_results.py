@@ -226,7 +226,7 @@ class Returns(Pages):
 
     def test_the_lost_return_note_stays_when_other_returns_came(self):
         client.fetch = failing_first_return(page([BACK]))
-        out = tools.search_flights("EZE", "JFK", OUT, RETURN)
+        out = tools.google_flights("EZE", "JFK", OUT, RETURN)
         self.assertEqual((out["count"], out["note"]),
                          (1, "The return page failed to load for 1 of the outbounds, so their round trips are missing"))
 

@@ -1,10 +1,9 @@
 """The flights MCP tools and the shape of each answer. Nothing here may print: stdout belongs to the protocol."""
-import re
 from typing import Annotated, Literal, NotRequired, TypedDict
 
-from letsfly import airports, errors, links, metasearch, models, params, search
+from letsfly import airports, errors, fares, links, metasearch, models, params, search
 from letsfly.models import ParseError, ValidationError
-from letsfly.mcp import Range, serve, tool
+from letsfly.mcp import Range, replies, serve, tool
 from letsfly.tfs import booking_link
 
 # ChatGPT reads the first 512 characters and Codex 1,000 bytes, so the core goes first
@@ -15,9 +14,9 @@ INSTRUCTIONS = (
     "tool error carries a hint: follow it and retry.\n"
     "Use only airport codes find_airports returned or a flight tool accepted. Answer in the language of the request, "
     "cheapest option first (a nonstop or single ticket up to 10% dearer may lead, saying why), with its price, bags, "
-    "route, times and link.\n"
-    "metasearch_flights is EXPENSIVE: explore with the free tools, then call it once for each trip you offer, one at "
-    "a time. When its budget has a warning, ask the user before another call."
+    "route, times, where to buy and link.\n"
+    "Each search asks every seller live: search_flights can take 30 s, cheapest_dates a minute. sellers some: say in "
+    "one line that these may not be the lowest fares."
 )
 
 Airports = Annotated[str, "IATA code, or several separated by commas (EZE,AEP)"]
@@ -28,6 +27,7 @@ CurrencyCode = Annotated[str, f"ISO 4217 code of every price; Google Flights pri
                               f"{' '.join(sorted(params.CURRENCIES))}"]
 Link = Annotated[str, f"Short local link ({links.BASE}/<id>) that opens the real page"]
 CODESHARE_ROWS = 3
+GOOGLE = "google.com"
 
 
 class Layover(TypedDict):
@@ -53,12 +53,22 @@ class Bags(TypedDict):
     checked: Annotated[int | None, "Checked bags included; null when not reported"]
 
 
+Fee = Annotated[float | Literal["included"], "included in the fare, or the fee the seller quotes in USD; missing when it does not say"]
+
+
 class Flight(TypedDict):
     price: Annotated[float | None, "Fare for all adults; on a round trip, for this outbound and return pair"]
     airlines: Annotated[str, "Airlines selling the legs"]
     bags: Annotated[Bags, "Bags the fare includes"]
-    out: Annotated[Direction, "Outbound"]
-    back: NotRequired[Annotated[Direction, "Return, on a round trip"]]
+    out: Annotated[Direction, "Outbound, or the first leg of a multi-city trip"]
+    back: NotRequired[Annotated[Direction, "Return, or the second leg of a multi-city trip"]]
+    more: NotRequired[Annotated[list[Direction], "Legs after the second, on a multi-city trip"]]
+    seller: Annotated[str | None, Range(le=metasearch.NAME_MAX),
+                      "Agency or airline whose site the link books at this price; null: the link opens a page that lists where to buy"]
+    site: Annotated[str | None, "Domain where it is bought, in punycode when not ASCII; show it with the link; null when unknown"]
+    bag_fee: NotRequired[Annotated[Fee, "Checked bags"]]
+    changes: NotRequired[Annotated[Fee, "Changing the dates"]]
+    refunds: NotRequired[Annotated[Fee, "A refund"]]
     price_estimated: NotRequired[Annotated[bool, "The pair had no quote, so price is the outbound's"]]
     price_other_seller: NotRequired[Annotated[bool, "The price comes from the search without airlines, maybe another seller's"]]
     self_transfer: NotRequired[Annotated[bool, "Separate tickets: a missed connection is the traveller's problem"]]
@@ -81,20 +91,18 @@ class PriceReference(TypedDict):
     history: Annotated[PriceHistory | None, "How lowest moved; null when there is none, as with over 1 adult or in first class"]
 
 
-class FlightsResult(TypedDict):
-    currency: Currency
-    count: Annotated[int, "Rows in flights"]
-    flights: Annotated[list[Flight], "The cheapest of each distinct outbound first, then the rest, cheapest first"]
-    codeshares: NotRequired[Annotated[list[dict], "Up to 3 rows like flights', with a partner's flight the airlines asked for also sell"]]
-    codeshares_total: NotRequired[Annotated[int, "How many such rows the search found"]]
-    note: NotRequired[Annotated[str, "Why some round trips are missing"]]
-    price_reference: NotRequired[Annotated[PriceReference, "The price reference of this search; missing when there is none"]]
+SELLERS = ("all: fares from every seller. some: fares from some sellers only, so a cheaper fare may be missing; a search "
+           "before all_sellers_in returns the same sellers. Say in one line that these may not be the lowest fares, and "
+           "offer to search again later")
 
 
 DateRow = TypedDict("DateRow", {
     "date": Annotated[str, "Departure date, YYYY-MM-DD"],
     "return": NotRequired[Annotated[str, "Return date, with trip_days"]],
     "price": Annotated[float, "Lowest fare for all adults that day; with trip_days, for the round trip"],
+    "seller": NotRequired[Annotated[str, Range(le=metasearch.NAME_MAX), "Who sells the fare at price, on a date searched live"]],
+    "site": NotRequired[Annotated[str | None, "Domain where it is bought; null when unknown"]],
+    "link": NotRequired[Annotated[str, "Short local link to the fare at price"]],
 })
 
 
@@ -103,7 +111,10 @@ class DatesResult(TypedDict):
     count: Annotated[int, "Rows in dates"]
     dates: Annotated[list[DateRow], "Cheapest first"]
     missing_dates: NotRequired[Annotated[list[str], "Dates whose page failed: unknown, not without flights"]]
-    note: NotRequired[Annotated[str, "Every page loaded and none had fares"]]
+    note: NotRequired[Annotated[str, "Why fares may be missing: no page had fares, or some sellers did not answer"]]
+    sellers: Annotated[Literal["all", "some"], SELLERS]
+    all_sellers_in: Annotated[int | None, "Seconds until a search sees every seller again: 0 with sellers all; null when unknown, and note says why"]
+    cost: Annotated[int, "Live seller searches this call spent, shared by every session on this machine"]
 
 
 class Airport(TypedDict):
@@ -118,7 +129,6 @@ class AirportsResult(TypedDict):
 
 
 Code = Annotated[str, "One IATA airport code, or a city code the metasearch opens into its airports (BUE: EZE and AEP)"]
-Fee = Annotated[float | Literal["included"], "included in the fare, or the fee the seller quotes in USD; missing when it does not say"]
 MAX_LEGS = 6  # as the web builds
 SUMMARY_AIRLINES = 5
 
@@ -160,12 +170,26 @@ class AirlineLowest(TypedDict):
 
 
 class Summary(TypedDict):
-    by_airline: Annotated[list[AirlineLowest], "Lowest fares per airline and stops over the whole result, before the filters, cheapest airline first, up to 5"]
+    by_airline: NotRequired[Annotated[list[AirlineLowest], "Lowest fares per airline and stops over the whole result, before the filters, cheapest airline first, up to 5"]]
     cheapest_nonstop: NotRequired[Annotated[int, "Index in flights of the cheapest with no layovers"]]
     cheapest_single_ticket: NotRequired[Annotated[int, "Index in flights of the cheapest without separate tickets"]]
     cheapest_with_carry_on: NotRequired[Annotated[int, "Index in flights of the cheapest with a carry-on included"]]
     cheapest_with_checked_bag: NotRequired[Annotated[int, "Index in flights of the cheapest with a checked bag included"]]
     fastest: NotRequired[Annotated[int, "Index in flights of the shortest in total hours"]]
+
+
+class FlightsResult(TypedDict):
+    currency: Currency
+    count: Annotated[int, "Rows in flights"]
+    flights: Annotated[list[Flight], "One row per itinerary at its lowest fare: the cheapest of each distinct outbound first, then the rest, cheapest first; rows the summary points to come after the limit"]
+    summary: Annotated[Summary, "What to compare without searching again"]
+    codeshares: NotRequired[Annotated[list[dict], "Up to 3 rows like flights', with a partner's flight the airlines asked for also sell"]]
+    codeshares_total: NotRequired[Annotated[int, "How many such rows the search found"]]
+    note: NotRequired[Annotated[str, "Why some fares are missing"]]
+    price_reference: NotRequired[Annotated[PriceReference, "The price reference of this search; missing when there is none"]]
+    sellers: Annotated[Literal["all", "some"], SELLERS]
+    all_sellers_in: Annotated[int | None, "Seconds until a search sees every seller again: 0 with sellers all; null when unknown, and note says why"]
+    cost: Annotated[int, "Live seller searches this call spent, shared by every session on this machine"]
 
 
 MetaReference = TypedDict("MetaReference", {
@@ -205,26 +229,6 @@ class MetaFailure(TypedDict):
     budget: Annotated[Budget, "This IP's metasearch searches and their running streak"]
 
 
-class SeenPrice(TypedDict):
-    date: NotRequired[Annotated[str, "Departure date, or return date with outbound, YYYY-MM-DD"]]
-    month: NotRequired[Annotated[str, "Month YYYY-MM, without month"]]
-    price: Annotated[float, "Lowest fare seen"]
-    low: NotRequired[Annotated[bool, "Present when the metasearch marks the day among the cheapest"]]
-
-
-class SeenResult(TypedDict):
-    currency: Currency
-    count: Annotated[int, "Rows in prices"]
-    kind: Annotated[Literal["months", "departures", "returns"], "What each row is"]
-    prices: Annotated[list[SeenPrice], "In date order"]
-    seen: Annotated[str, "Where the prices come from and what to do with them"]
-    note: NotRequired[Annotated[str, "No prices seen"]]
-
-
-def _flight(leg):
-    return leg.flight_number if leg.flight_number.startswith(leg.airline) else f"{leg.airline}{leg.flight_number}"
-
-
 def _route(legs):
     """EZE-GRU-NRT, with an airport change shown as AEP/EZE where a leg leaves from another airport."""
     stops = [legs[0].origin]
@@ -235,13 +239,13 @@ def _route(legs):
 
 def _direction(itinerary, shared_with=frozenset()):
     legs = itinerary.legs
-    operated = {_flight(leg): leg.operator for leg in legs
+    operated = {fares.flight_code(leg): leg.operator for leg in legs
                 if leg.operator and not leg.operator.lower().startswith(leg.airline_name.lower())}
-    sold_as = {_flight(leg): " ".join(leg.sold_as[code] for code in sorted(shared_with & leg.sold_as.keys()))
+    sold_as = {fares.flight_code(leg): " ".join(leg.sold_as[code] for code in sorted(shared_with & leg.sold_as.keys()))
                for leg in legs if leg.airline not in shared_with and shared_with & leg.sold_as.keys()}
     return {
         "route": _route(legs),
-        "flights": " ".join(_flight(leg) for leg in legs),
+        "flights": " ".join(fares.flight_code(leg) for leg in legs),
         "depart": legs[0].departs.strftime("%Y-%m-%d %H:%M"),
         "arrive": legs[-1].arrives.strftime("%Y-%m-%d %H:%M"),
         "hours": round(itinerary.minutes / 60, 1),
@@ -251,27 +255,30 @@ def _direction(itinerary, shared_with=frozenset()):
     } | ({"sold_as": sold_as} if sold_as else {})
 
 
+def _google_row(trip, query, currency, link, shared_with=frozenset()):
+    outbound, back = trip if isinstance(trip, tuple) else (trip, None)
+    fare = fares.priced(trip)
+    names = [leg.airline_name for direction in (outbound, back) if direction for leg in direction.legs]
+    row = {"price": fare.price, "airlines": ", ".join(dict.fromkeys(names)),
+           "bags": {"carry_on": fare.carry_on, "checked": fare.checked}, "out": _direction(outbound, shared_with),
+           "seller": None, "site": GOOGLE}
+    if back and back.price is None and outbound.price is not None:
+        row["price_estimated"] = True
+    if fare.price_other_seller:
+        row["price_other_seller"] = True
+    if back:
+        row["back"] = _direction(back, shared_with)
+    if outbound.self_transfer or (back and back.self_transfer):
+        row["self_transfer"] = True
+    if link:
+        row["link"] = links.short(booking_link([outbound, back] if back else [outbound], query.seat, query.adults,
+                                               currency))
+    return row
+
+
 def _flight_rows(trips, query, currency, limit, all_links, shared_with=frozenset()):
-    rows = []
-    for index, trip in enumerate(_varied(sorted(trips, key=lambda f: _priced(f).price or float("inf")))[:limit]):
-        outbound, back = trip if isinstance(trip, tuple) else (trip, None)
-        fare = _priced(trip)
-        names = [leg.airline_name for direction in (outbound, back) if direction for leg in direction.legs]
-        row = {"price": fare.price, "airlines": ", ".join(dict.fromkeys(names)),
-               "bags": {"carry_on": fare.carry_on, "checked": fare.checked}, "out": _direction(outbound, shared_with)}
-        if back and back.price is None and outbound.price is not None:
-            row["price_estimated"] = True
-        if fare.price_other_seller:
-            row["price_other_seller"] = True
-        if back:
-            row["back"] = _direction(back, shared_with)
-        if outbound.self_transfer or (back and back.self_transfer):
-            row["self_transfer"] = True
-        if all_links or index < 2:
-            row["link"] = links.short(booking_link([outbound, back] if back else [outbound], query.seat, query.adults,
-                                                   currency))
-        rows.append(row)
-    return rows
+    trips = fares.varied(sorted(trips, key=lambda f: fares.priced(f).price or float("inf")))[:limit]
+    return [_google_row(trip, query, currency, all_links or index < 2, shared_with) for index, trip in enumerate(trips)]
 
 
 @tool()
@@ -279,7 +286,8 @@ def search_flights(
     origin: Airports,
     destination: Airports,
     date: Day,
-    return_date: Annotated[str | None, "Return date YYYY-MM-DD; without it, one way"] = None,
+    return_date: Annotated[str | None, "Return date YYYY-MM-DD; without it and without next_legs, one way"] = None,
+    next_legs: Annotated[list[NextLeg] | None, "Multi-city, priced as one trip: the legs after the first, in order, up to 6 in all; one airport or city code per side, USD"] = None,
     max_stops: Stops = "ANY",
     airlines: Annotated[list[str] | None, "Only these airlines, IATA codes (AR, DM); partners' flights they also sell come apart in codeshares"] = None,
     departure_window: Annotated[str | None, "Hours the outbound may leave, for example 6-20, up to 20:59; the return is not filtered"] = None,
@@ -288,50 +296,88 @@ def search_flights(
     cabin: Literal["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] = "ECONOMY",
     currency: CurrencyCode = "USD",
     limit: Annotated[int, Range(1, 20)] = 5,
-    all_links: Annotated[bool, "Booking link on every row; by default only the first 2 rows carry one"] = False,
+    all_links: Annotated[bool, "Booking link on every row; by default only the first 2 rows of google.com carry one"] = False,
 ) -> FlightsResult:
-    """Flights on one date, or round trips with return_date: the cheapest of each distinct outbound first, then by
-    price. price: for all adults, on a round trip for the pair (price_estimated: the outbound's; price_other_seller:
-    maybe not the airline's, say so). null bags: not reported. self_transfer: separate tickets. AEP/EZE in route
-    and change_of_airport: the next leg leaves from another airport. overnight: touches 00:00 to 05:00. operated_by: who
-    flies a leg when not the seller. codeshares: up to 3 rows with a partner's flight the airlines also sell (number in
-    sold_as): always mention them, apart. price_reference ignores airlines and hours: lowest (a pair can beat it),
-    typical, low to high, in price's terms; history: weekly lowest since from, daily min and max. No flights: an error
-    that says why."""
+    """Flights on one date, or round trips with return_date, from every seller: one row per itinerary at its lowest
+    fare, the cheapest of each distinct outbound first, then by price. price: for all adults, on a round trip for the
+    pair (price_estimated: the outbound's; price_other_seller: maybe not the airline's, say so). null bags: not
+    reported. self_transfer: separate tickets. AEP/EZE in route and change_of_airport: the next leg leaves from another
+    airport. overnight: touches 00:00 to 05:00. operated_by: who flies a leg when not the seller. codeshares: up to 3
+    rows with a partner's flight the airlines also sell (number in sold_as): always mention them, apart. summary:
+    never search again to filter or sort. price_reference: typical, low to high, in price's terms. No flights: an
+    error that says why."""
+    if next_legs:
+        return _multi_city(origin, destination, date, return_date, next_legs, max_stops, airlines, departure_window,
+                           return_window, adults, cabin, currency, limit)
+    return _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window, adults,
+                   cabin, currency, limit, all_links, live=True)
+
+
+@replies
+def google_flights(origin, destination, date, return_date=None, max_stops="ANY", airlines=None, departure_window=None,
+                   return_window=None, adults=1, cabin="ECONOMY", currency="USD", limit=5, all_links=False):
+    """search_flights on Google alone, spending no metasearch search: the audit checks Google's own data."""
+    return _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window,
+                   adults, cabin, currency, limit, all_links, live=False)
+
+
+def _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window, adults, cabin,
+            currency, limit, all_links, live):
     query = params.flight_search(origin, destination, date, return_date, max_stops, airlines, departure_window,
                                  return_window, adults, cabin, currency)
-    found, lost, reference = search.flights(query)
-    asked, shared = search.split(found, query.airlines)
-    currency = query.currency
-    rows = _flight_rows(asked, query, currency, limit, all_links)
-    out = {"currency": currency, "count": len(rows), "flights": rows}
-    if shared:
-        out["codeshares"] = _flight_rows(shared, query, currency, min(limit, CODESHARE_ROWS), all_links, query.airlines)
-        out["codeshares_total"] = len(shared)
-    if lost:
-        out["note"] = f"The return page failed to load for {lost} of the outbounds, so their round trips are missing"
-    if reference:
-        out["price_reference"] = reference
-    return out
+    found = fares.flights(query, max_stops, cabin, live)
+    if found.error:
+        if found.cost:
+            return errors.result(found.error) | {"cost": found.cost}
+        raise found.error
+    extra = {}
+    if found.shared:
+        extra["codeshares"] = _flight_rows(found.shared, query, query.currency, min(limit, CODESHARE_ROWS), all_links,
+                                           query.airlines)
+        extra["codeshares_total"] = len(found.shared)
+    return _reply(found, query, query.currency, limit, all_links, extra)
 
 
-def _varied(trips):
-    """The cheapest trip of each distinct outbound first, then the rest, keeping price order within each."""
-    seen, first, rest = set(), [], []
-    for trip in trips:
-        outbound = trip[0] if isinstance(trip, tuple) else trip
-        key = tuple((leg.airline, leg.flight_number, leg.departs) for leg in outbound.legs)
-        (rest if key in seen else first).append(trip)
-        seen.add(key)
-    return first + rest
+def _multi_city(origin, destination, date, return_date, next_legs, max_stops, airlines, departure_window,
+                return_window, adults, cabin, currency, limit):
+    """A multi-city trip, which only the metasearch prices as one."""
+    legs = _meta_legs(origin, destination, date, return_date, next_legs)
+    codes, hours = params.airline_codes(airlines), params.departure_window(departure_window)
+    if return_window:
+        raise ValidationError("The return window needs a return date", "return_window")
+    if params.parse_currency(currency) != "USD":
+        raise ValidationError("A multi-city trip prices in USD", "currency")
+    found = fares.multi_city(legs, adults, cabin, max_stops, codes, hours)
+    if found.error:
+        if found.cost:
+            return errors.result(found.error) | {"cost": found.cost}
+        raise found.error
+    return _reply(found, None, "USD", limit, True)
 
 
-def _priced(trip):
-    """The itinerary that carries the fare: on a round trip, the return quoted for that outbound."""
-    if not isinstance(trip, tuple):
-        return trip
-    outbound, back = trip
-    return back if back.price is not None else outbound
+def _reply(found, query, currency, limit, all_links, extra=None):
+    """The rows, summary, notes and sellers of one search's fares; extra (the codeshares) goes before the notes."""
+    picked, summary = fares.chosen(found.fares, limit)
+    rows, linked = [], 0
+    for fare in picked:  # a Google row names no seller, so its link is where to buy: the first 2 carry one
+        rows.append(_joined_row(fare, query, currency, all_links or (fare.offer is None and linked < 2)))
+        linked += fare.offer is None
+    if found.matrix:
+        summary = {"by_airline": _by_airline(found.matrix)} | summary
+    out = {"currency": currency, "count": len(rows), "flights": rows, "summary": summary} | (extra or {})
+    if found.notes:
+        out["note"] = ". ".join(found.notes)
+    if found.reference:
+        out["price_reference"] = found.reference
+    every = found.every
+    return out | {"sellers": "all" if every else "some", "all_sellers_in": 0 if every else found.pause or None,
+                  "cost": found.cost}
+
+
+def _joined_row(fare, query, currency, link):
+    if fare.offer is None:
+        return _google_row(fare.trip, query, currency, link)
+    return {"site": None} | _meta_row(fare.offer)
 
 
 @tool()
@@ -346,23 +392,46 @@ def cheapest_dates(
     currency: CurrencyCode = "USD",
     limit: Annotated[int, Range(1, 60)] = 10,
 ) -> DatesResult:
-    """Lowest price per departure date, cheapest first, 93 dates at most. price: for all adults, for the round trip
-    with trip_days. missing_dates: their page failed, so they are unknown, not empty."""
+    """Lowest price per departure date, cheapest first, 93 dates at most: a sweep of every date, with its best dates
+    searched live on every seller (seller, site and link: a live fare that beat the sweep). price: for all adults,
+    for the round trip with trip_days. missing_dates: their page failed, so they are unknown, not empty."""
+    return _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live=True)
+
+
+@replies
+def google_dates(origin, destination, start_date, end_date, trip_days=None, adults=1, max_stops="ANY", currency="USD",
+                 limit=10):
+    """cheapest_dates on Google alone, spending no metasearch search: the audit checks Google's own data."""
+    return _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live=False)
+
+
+def _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live):
     query, days = params.date_search(origin, destination, start_date, end_date, trip_days, adults, max_stops,
                                      currency)
-    found, missing = search.dates(query, days, trip_days)
-    rows = [{"date": day, **({"return": back} if back else {}), "price": price}
-            for day, back, price in sorted(found, key=lambda d: d[2])[:limit]]
+    found = fares.dates(query, days, trip_days, adults, max_stops, live)
+    rows = {day: {"date": day, **({"return": back} if back else {}), "price": price} for day, back, price in found.sweep}
+    for day, offer in found.lowest.items():
+        if offer.price < rows[day]["price"]:
+            rows[day] |= {"price": offer.price, "seller": offer.sellers[0][0], "site": offer.site} | (
+                {"link": offer.link} if offer.link else {})
+    rows = sorted(rows.values(), key=lambda r: r["price"])[:limit]
     out = {"currency": query.currency, "count": len(rows), "dates": rows}
-    if missing:
-        out["missing_dates"] = missing
+    notes = []
+    if found.missing:
+        out["missing_dates"] = found.missing
     elif not rows:
-        out["note"] = "Every page loaded and none had fares for these dates"
-    return out
+        notes.append("Every page loaded and none had fares for these dates")
+    if found.note:
+        notes.append(found.note)
+    if notes:
+        out["note"] = ". ".join(notes)
+    every = found.every
+    return out | {"sellers": "all" if every else "some", "all_sellers_in": 0 if every else found.pause or None,
+                  "cost": found.cost}
 
 
-@tool(cost="expensive")
-def metasearch_flights(
+@replies
+def meta_flights(
     origin: Code,
     destination: Code,
     date: Day,
@@ -409,7 +478,7 @@ def _meta_answer(result, cost, legs, filters, cabin, currency, limit):
                                "the metasearch had none now; retrying spends 1 more search")
     filters = {"max_stops": max_stops != "ANY", "airlines": bool(codes), "departure_window": bool(hours),
                "return_window": bool(back_hours)}
-    kept = [o for o in result["offers"] if _meta_keeps(o, max_stops, codes, hours, back_hours)]
+    kept = [o for o in result["offers"] if fares.keeps(o, max_stops, codes, hours, back_hours)]
     if not kept:
         named = [name for name, on in filters.items() if on]
         raise search.FilteredOut(f"The metasearch has {len(result['offers'])} itineraries, but {', '.join(named)} leave "
@@ -452,37 +521,8 @@ def _different_cities(origin, destination, param):
         raise ValidationError(f"{origin} and {destination} are in the same city", param)
 
 
-def _meta_keeps(offer, max_stops, codes, hours, back_hours):
-    most = {"ANY": None, "NON_STOP": 0, "ONE_STOP": 1, "TWO_PLUS_STOPS": 2}[max_stops]
-    directions = offer.directions
-    if most is not None and any(len(d.layovers) > most for d in directions):
-        return False
-    if codes and any(leg.airline not in codes for d in directions for leg in d.legs):
-        return False
-    if hours and not hours[0] <= directions[0].legs[0].departs.hour <= hours[1]:
-        return False
-    return not back_hours or back_hours[0] <= directions[1].legs[0].departs.hour <= back_hours[1]
-
-
-HIGHLIGHTS = {
-    "cheapest_nonstop": lambda o: all(not d.layovers for d in o.directions),
-    "cheapest_single_ticket": lambda o: not any(d.self_transfer for d in o.directions),
-    "cheapest_with_carry_on": lambda o: o.carry_on == 1,
-    "cheapest_with_checked_bag": lambda o: o.checked == 1,
-}
-
-
 def _meta_rows(offers, limit):
-    """The rows, cheapest of each distinct outbound first, and the summary's indexes; an offer the summary points to
-    that falls past the limit is appended, so every index opens a row."""
-    by_price = sorted(offers, key=lambda o: o.price)
-    chosen = [o for _, o in _varied([(o.directions[0], o) for o in by_price])][:limit]
-    picks = {name: next((o for o in by_price if test(o)), None) for name, test in HIGHLIGHTS.items()}
-    picks["fastest"] = min(by_price, key=lambda o: sum(d.minutes for d in o.directions))
-    missing = {id(o): o for o in picks.values() if o is not None and not any(o is c for c in chosen)}
-    chosen += sorted(missing.values(), key=lambda o: o.price)
-    summary = {name: next(i for i, o in enumerate(chosen) if o is offer)
-               for name, offer in picks.items() if offer is not None}
+    chosen, summary = fares.chosen(offers, limit)
     return [_meta_row(o) for o in chosen], summary
 
 
@@ -529,44 +569,6 @@ def _meta_reference(days):
     prices = [p for _, p in days]
     return {"from": days[0][0], "to": days[-1][0], "days": len(days), "latest": prices[-1], "low": min(prices),
             "high": max(prices)}
-
-
-SEEN = "Seen in other users' searches, with no date of when: confirm the chosen dates with metasearch_flights"
-
-
-@tool()
-def metasearch_dates(
-    origin: Code,
-    destination: Code,
-    month: Annotated[str | None, "YYYY-MM: the lowest fare per day of that month; without it, per month for 12 months"] = None,
-    outbound: Annotated[str | None, "Departure date YYYY-MM-DD: then the days of month are the returns for it"] = None,
-    one_way: Annotated[bool, "One way fares; by default round trips, with any stay"] = False,
-    currency: Literal["USD"] = "USD",
-) -> SeenResult:
-    """Free: lowest fares the metasearch saw in other users' searches, per month for the next 12 or per day of month
-    (with outbound, the returns for it). Undated, and days nobody searched are missing: pick dates with it, then
-    confirm them with one metasearch_flights. low marks the cheapest days."""
-    o, d = metasearch.code(origin, "origin"), metasearch.code(destination, "destination")
-    _different_cities(o, d, "destination")
-    if month is not None and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
-        raise ParseError(f"'{month}' is not a month: YYYY-MM", "month")
-    if month is not None and month < models.today().strftime("%Y-%m"):
-        raise ValidationError(f"{month} is over", "month")
-    if outbound is not None:
-        if one_way:
-            raise ValidationError("outbound gives the returns of a round trip: drop one_way", "outbound")
-        outbound = params._segment_date(outbound, [o], [d], "outbound")
-        month = month or outbound[:7]
-    if month is None:
-        kind, rows = "months", [{"month": m, "price": p} for m, p in metasearch.months(o, d, not one_way)]
-    else:
-        kind = "returns" if outbound else "departures"
-        rows = [{"date": day, "price": p} | ({"low": True} if low else {})
-                for day, p, low in metasearch.calendar(o, d, month, not one_way, outbound)]
-    out = {"currency": currency, "count": len(rows), "kind": kind, "prices": rows, "seen": SEEN}
-    if not rows:
-        out["note"] = "The metasearch saw no fares for this route and period"
-    return out
 
 
 @tool()

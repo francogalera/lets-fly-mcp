@@ -11,7 +11,7 @@ from letsfly import client, errors, mcp, metasearch, models, tools
 from test_decode import BACK, GLUED, NIGHT, NOW, REGIONAL
 from test_mcp import converse
 
-TOOLS = ("search_flights", "cheapest_dates", "find_airports", "metasearch_flights", "metasearch_dates")
+TOOLS = ("search_flights", "cheapest_dates", "find_airports")
 
 
 def fields(schema, path=""):
@@ -47,13 +47,18 @@ class OutputSchema(unittest.TestCase):
     def fits(self, tool, out):
         self.assertEqual(mcp.problems(json.loads(json.dumps(out)), self.schemas[tool]), [])
 
+    def test_three_tools_and_no_other(self):
+        listed = converse({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]["result"]["tools"]
+        self.assertEqual(sorted(t["name"] for t in listed if not t["name"].startswith("test_")), sorted(TOOLS))
+
     def test_every_field_has_a_description(self):
         self.assertEqual(sorted(self.schemas), sorted(TOOLS))
         paths = {name: dict(fields(schema)) for name, schema in self.schemas.items()}
         self.assertIn("flights[].out.layovers[].overnight", paths["search_flights"])
         self.assertIn("price_reference.history.weekly", paths["search_flights"])
         self.assertIn("error.hint", paths["find_airports"])
-        self.assertEqual({"budget.shared", "budget.blocked_at", "budget.warning"} - paths["metasearch_flights"].keys(), set())
+        self.assertEqual({"sellers", "all_sellers_in", "cost", "flights[].seller", "flights[].site", "summary.fastest"}
+                         - paths["search_flights"].keys(), set())
         for name, found in paths.items():
             for path, schema in found.items():
                 with self.subTest(f"{name} {path}"):
@@ -91,28 +96,20 @@ class OutputSchema(unittest.TestCase):
         self.assertIn("note", out)
         self.fits("cheapest_dates", out)
 
-    def test_metasearch_flights_fit(self):
-        session = fake_metasearch.Session(graph={"statsLast90": [{"avg_price": 900, "created": "2026-09-01"}]})
-        replies = iter([None, {"used_last_hour": 12, "blocked_at": "2026-12-01T09:00:00Z"}])
+    def test_joined_flights_fit(self):
+        session = fake_metasearch.Session(fake_metasearch.ONE_WAY)
+        replies = iter([None, None, {"used_last_hour": 12, "blocked_at": "2026-12-01T09:00:00Z"}])
+        client.fetch = lambda url: page([REGIONAL])
         with mock.patch.object(metasearch, "_session", lambda: session), mock.patch.object(metasearch, "sleep", lambda s: None), \
                 mock.patch.object(metasearch, "_proxy", lambda method, path: next(replies, None)):
             metasearch._cache.clear()
-            self.fits("metasearch_flights", tools.metasearch_flights("EZE", "MAD", "2026-12-10", "2026-12-20"))
-            session.result = fake_metasearch.ONE_WAY
-            out = tools.metasearch_flights("AEP", "MDZ", "2026-12-10", limit=1)
-            self.assertEqual({"shared", "blocked_at", "warning"} - out["budget"].keys(), set())
-            self.fits("metasearch_flights", out)
-            failed = tools.metasearch_flights("AEP", "MDZ", "2026-12-11", airlines=["AA"])
-            self.assertEqual(set(failed), {"error", "cost", "budget"})
-            self.fits("metasearch_flights", failed)
+            out = tools.search_flights("EZE", "BOS", "2026-12-10", all_links=True)
+            self.assertEqual((out["sellers"], [r["seller"] for r in out["flights"]]), ("all", ["JetSMART", None]))
+            self.fits("search_flights", out)
+            paused = tools.search_flights("EZE", "BOS", "2026-12-11")
+            self.assertEqual((paused["sellers"], paused["all_sellers_in"]), ("some", None))
+            self.fits("search_flights", paused)
             metasearch._cache.clear()
-
-    def test_metasearch_dates_fit(self):
-        session = fake_metasearch.Session(graph={"calendarFlightPrices": [{"price": 550, "calendardate": "2026-12-11",
-                                                                           "isLowprice": True}]})
-        with mock.patch.object(metasearch, "_session", lambda: session):
-            self.fits("metasearch_dates", tools.metasearch_dates("BUE", "MAD", month="2026-12"))
-            self.fits("metasearch_dates", tools.metasearch_dates("BUE", "MAD"))
 
     def test_airports_fit(self):
         self.fits("find_airports", tools.find_airports("Londres"))
@@ -135,13 +132,13 @@ class OutputSchema(unittest.TestCase):
         rows = self.schemas["search_flights"]["anyOf"][0]["properties"]["flights"]["items"]
         self.assertEqual(mcp.problems(json.loads(json.dumps(out["codeshares"][0])), rows), [])
 
-    def test_metasearch_names_publish_their_max_length_and_a_longer_one_is_caught(self):
-        paths = dict(fields(self.schemas["metasearch_flights"]))
-        self.assertEqual((paths["flights[].seller"]["maxLength"], paths["summary.by_airline[].airline"]["maxLength"]),
+    def test_seller_names_publish_their_max_length_and_a_longer_one_is_caught(self):
+        paths = dict(fields(self.schemas["search_flights"]))
+        self.assertEqual((paths["flights[].seller"]["anyOf"][0]["maxLength"], paths["summary.by_airline[].airline"]["maxLength"]),
                          (60, 60))
         out = {"flights": [{"seller": "S" * 61}]}
         self.assertIn(("flights[0].seller", "flights[0].seller: longer than 60 characters"),
-                      mcp.problems(out, self.schemas["metasearch_flights"]["anyOf"][0]))
+                      mcp.problems(out, self.schemas["search_flights"]["anyOf"][0]))
 
     def test_a_result_that_breaks_the_schema_is_caught(self):
         client.fetch = lambda url: page([REGIONAL])

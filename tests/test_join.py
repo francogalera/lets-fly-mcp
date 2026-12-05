@@ -1,0 +1,236 @@
+"""search_flights on both sources written by hand: Google's page through client.fetch and the metasearch through its
+fake session, joined into one list."""
+import unittest
+
+import fake_metasearch as fake
+from fake_pages import days, leg, page, row
+from letsfly import client, tools
+from test_metasearch import Base
+
+DAY = "2027-03-05"
+SKY_JA = leg("JA3078", "AEP", "MDZ", f"{DAY} 20:00", f"{DAY} 21:50", "JetSMART")
+SKY_AR = leg("AR1400", "AEP", "MDZ", f"{DAY} 08:00", f"{DAY} 09:50", "Aerolíneas Argentinas")
+
+
+def meta_one_way(price=82.13, self_transfer=False, checked=False, url="https://seller.test/book"):
+    return fake.body([fake.itinerary([fake.segment([fake.flight("JA3078", "AEP", "MDZ", f"{DAY} 20:00", f"{DAY} 21:50",
+                                                                 self_transfer=self_transfer)], 110)],
+                                     [("JetSMART", price)], checked=checked, url=url)])
+
+
+class ByDay(fake.Session):
+    """The metasearch with one result per searched trip key (EZE-MAD.14-4-2027), empty for the rest."""
+
+    def __init__(self, results, **kwargs):
+        super().__init__(**kwargs)
+        self.results, self.key = results, None
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        if url.endswith("/flights/search"):
+            self.key = params["s"]
+        if "/flights/rpull/" in url:
+            self.calls.append(("/flights/rpull/", params or {}))
+            return fake.Response(fake.pack(self.results.get(self.key, fake.EMPTY)))
+        return super().get(url, params, headers, timeout)
+
+
+class Joined(Base):
+    def setUp(self):
+        super().setUp()
+        self.real_fetch = client.fetch
+        self.google([row([SKY_JA], 95, 110, carry_on=1, checked=0), row([SKY_AR], 120, 110, carry_on=1, checked=1)])
+
+    def tearDown(self):
+        client.fetch = self.real_fetch
+        super().tearDown()
+
+    def google(self, rows):
+        client.fetch = lambda url: page(rows)
+
+    def search(self, **arguments):
+        return tools.search_flights(**({"origin": "AEP", "destination": "MDZ", "date": DAY} | arguments))
+
+    def test_joined_the_same_flight_from_both_sources_is_one_row_at_its_lowest_fare(self):
+        self.serve(fake.Session(meta_one_way()))
+        out = self.search()
+        self.assertEqual([(r["out"]["flights"], r["price"]) for r in out["flights"]], [("JA3078", 82.13), ("AR1400", 120)])
+        sky, ar = out["flights"]
+        self.assertEqual((sky["seller"], sky["site"], sky["link"]), ("JetSMART", "seller.test", "https://seller.test/book"))
+        self.assertEqual(sky["bags"], {"carry_on": 1, "checked": 0})
+        self.assertEqual((ar["seller"], ar["site"]), (None, "google.com"))
+        self.assertTrue(ar["link"].startswith("https://www.google.com/travel/flights/booking?tfs="))
+        self.assertEqual((out["cost"], out["sellers"], out["all_sellers_in"]), (1, "all", 0))
+
+    def test_joined_a_cheaper_google_fare_keeps_the_row_with_googles_link(self):
+        self.serve(fake.Session(meta_one_way(price=101.0)))
+        sky = self.search()["flights"][0]
+        self.assertEqual((sky["out"]["flights"], sky["price"], sky["seller"], sky["site"]), ("JA3078", 95, None, "google.com"))
+
+    def test_joined_a_different_bag_allowance_stays_apart(self):
+        self.google([row([SKY_JA], 95, 110, carry_on=1, checked=1)])
+        self.serve(fake.Session(meta_one_way(checked=False)))
+        rows = self.search()["flights"]
+        self.assertEqual([(r["price"], r["bags"]["checked"]) for r in rows], [(82.13, 0), (95, 1)])
+
+    def test_joined_separate_tickets_stay_apart_from_a_single_ticket(self):
+        self.serve(fake.Session(meta_one_way(self_transfer=True)))
+        rows = [r for r in self.search()["flights"] if r["out"]["flights"] == "JA3078"]
+        self.assertEqual([(r["price"], r.get("self_transfer", False)) for r in rows], [(82.13, True), (95, False)])
+
+    def test_joined_filters_drop_the_metasearch_rows_they_rule_out(self):
+        self.serve(fake.Session(meta_one_way()))
+        rows = self.search(departure_window="6-12")["flights"]
+        self.assertEqual([r["out"]["flights"] for r in rows], ["AR1400"])
+
+    def test_joined_an_airport_list_of_one_city_searches_its_city_code(self):
+        self.serve(fake.Session(meta_one_way()))
+        self.search(origin="EZE,AEP")
+        self.assertTrue(self.searched()["s"].startswith("BUE-MDZ."))
+
+    def test_joined_another_currency_or_two_cities_search_google_alone(self):
+        for arguments in ({"currency": "ARS"}, {"origin": "AEP,COR"}):
+            self.serve(fake.Session(meta_one_way()))
+            out = self.search(**arguments)
+            self.assertNotIn("/flights/search", self.paths(), arguments)
+            self.assertEqual((out["cost"], out["sellers"], out["all_sellers_in"]), (0, "some", None), arguments)
+
+    def test_seller_and_site_on_every_row_null_when_unknown(self):
+        self.serve(fake.Session(meta_one_way(url=None)))
+        rows = self.search(all_links=True)["flights"]
+        self.assertEqual([(r.get("seller", "missing"), r.get("site", "missing"), "link" in r) for r in rows],
+                         [("JetSMART", None, False), (None, "google.com", True)])
+
+    def test_google_only_while_the_streak_is_past_safe(self):
+        self.serve(fake.Session(meta_one_way()))
+        self.proxy_says["/budget"] = {"used_last_hour": 9, "streak_started_at": "2026-11-10T11:55:00Z",
+                                      "streak_seconds": 250, "streak_resets_in": 140}
+        out = self.search()
+        self.assertNotIn("/flights/search", self.paths())
+        self.assertEqual((out["sellers"], out["all_sellers_in"], out["cost"]), ("some", 140, 0))
+        self.assertEqual([(r["price"], r["site"]) for r in out["flights"]], [(95, "google.com"), (120, "google.com")])
+
+    def test_google_only_while_the_ip_may_be_blocked(self):
+        self.serve(fake.Session(meta_one_way()))
+        self.proxy_says["/budget"] = {"used_last_hour": 3, "blocked_at": "2026-11-10T11:00:00Z"}
+        out = self.search()
+        self.assertNotIn("/flights/search", self.paths())
+        self.assertEqual((out["sellers"], out["all_sellers_in"], out["cost"]), ("some", None, 0))
+        self.assertIn("for hours", out.get("note", ""))
+
+    def test_google_only_when_the_metasearch_fails_after_spending(self):
+        self.serve(fake.Session(meta_one_way(), override={"/flights/pull/": fake.Response(status=500, text="")}))
+        out = self.search()
+        self.assertEqual((out["sellers"], out["all_sellers_in"], out["cost"]), ("some", None, 1))
+        self.assertEqual([r["price"] for r in out["flights"]], [95, 120])
+
+
+    def test_multi_city_joined_prices_the_whole_trip_in_one_row(self):
+        legs = [("AEP", "MDZ", DAY, "JA3078"), ("MDZ", "SCL", "2027-03-09", "JA700"), ("SCL", "AEP", "2027-03-14", "JA701")]
+        self.serve(fake.Session(fake.body([fake.itinerary(
+            [fake.segment([fake.flight(code, o, d, f"{day} 10:00", f"{day} 12:00")], 120) for o, d, day, code in legs],
+            [("Agency M", 310.5)])])))
+        client.fetch = lambda url: self.fail("Google prices no multi-city trip as one")
+        out = self.search(next_legs=[{"origin": o, "destination": d, "date": day} for o, d, day, _ in legs[1:]])
+        trip = out["flights"][0]
+        self.assertEqual((trip["price"], trip["seller"], trip["back"]["flights"], [x["flights"] for x in trip["more"]]),
+                         (310.5, "Agency M", "JA700", ["JA701"]))
+        self.assertEqual(self.searched()["s"], "AEP-MDZ.5-3-2027.MDZ-SCL.9-3-2027.SCL-AEP.14-3-2027")
+        self.assertEqual((out["sellers"], out["cost"]), ("all", 1))
+
+    def test_multi_city_joined_while_paused_says_so_without_rows(self):
+        self.proxy_says["/budget"] = {"used_last_hour": 3, "blocked_at": "2026-11-10T11:00:00Z"}
+        client.fetch = lambda url: self.fail("Google prices no multi-city trip as one")
+        out = self.search(next_legs=[{"origin": "MDZ", "destination": "SCL", "date": "2027-03-09"}])
+        self.assertEqual((out["count"], out["sellers"], out["all_sellers_in"], out["cost"]), (0, "some", None, 0))
+
+
+    def test_dates_confirmed_live_on_googles_best_and_the_stored_cheapest(self):
+        google = {"01": 100, "02": 101, "03": 102, "04": 103, "05": 130, "06": 131}
+        client.fetch = lambda url: page([row([leg("AR1400", "AEP", "MDZ", f"{d} 08:00", f"{d} 09:50", "Aerolíneas")],
+                                             google[d[-2:]], 110) for d in days(url)])
+        live = {"01": 105, "02": 90, "05": 70}
+        stored = [{"outbound": "2027-03-05", "inbound": None, "dias": None, "price": 60},
+                  {"outbound": "2027-03-06", "inbound": None, "dias": None, "price": 99},
+                  {"outbound": "2027-04-01", "inbound": None, "dias": None, "price": 10}]
+        self.serve(ByDay({f"AEP-MDZ.{int(d)}-3-2027": meta_one_way(price=p).copy() for d, p in live.items()},
+                         graph={"cheapflights": stored}))
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-06")
+        self.assertEqual([(r["date"], r["price"], "link" in r) for r in out["dates"]],
+                         [("2027-03-05", 70, True), ("2027-03-02", 90, True), ("2027-03-01", 100, False),
+                          ("2027-03-03", 102, False), ("2027-03-04", 103, False), ("2027-03-06", 131, False)])
+        searched = sorted(params["s"] for path, params in self.session.calls if path == "/flights/search")
+        self.assertEqual(searched, [f"AEP-MDZ.{d}-3-2027" for d in (1, 2, 3, 5, 6)])
+        self.assertEqual((out["cost"], out["sellers"]), (5, "all"))
+
+
+    def test_dates_confirmed_on_a_stored_departure_whatever_its_stay(self):
+        google = {"01": 100, "02": 101, "03": 102, "04": 130}
+        client.fetch = lambda url: page([row([leg("AR1400", "AEP", "MDZ", f"{d} 08:00", f"{d} 09:50", "Aerolíneas")],
+                                             google[d[-2:]], 110) for d in sorted(days(url))[:1]])
+        stored = [{"outbound": "2027-03-04", "inbound": "2027-03-09", "price": 50}]
+        self.serve(ByDay({"AEP-MDZ.4-3-2027.MDZ-AEP.18-3-2027": meta_one_way(price=90)}, graph={"cheapflights": stored}))
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=14)
+        self.assertEqual([(r["date"], r["return"], r["price"]) for r in out["dates"]][0], ("2027-03-04", "2027-03-18", 90))
+
+
+    def two_cheaper_metasearch_fares(self):
+        flights = [("JA3078", "20:00", "21:50", 82.13), ("JA3080", "21:00", "22:50", 85.0)]
+        return fake.body([fake.itinerary([fake.segment([fake.flight(code, "AEP", "MDZ", f"{DAY} {up}", f"{DAY} {down}")],
+                                                       110)], [("JetSMART", price)]) for code, up, down, price in flights])
+
+    def test_joined_the_first_two_google_rows_link_wherever_they_land(self):
+        self.google([row([SKY_AR], 120, 110, carry_on=1, checked=1)])
+        self.serve(fake.Session(self.two_cheaper_metasearch_fares()))
+        rows = self.search()["flights"]
+        self.assertEqual([(r["out"]["flights"], "link" in r) for r in rows], [("JA3078", True), ("JA3080", True), ("AR1400", True)])
+
+    def test_joined_a_trip_in_the_cache_answers_every_seller_while_paused(self):
+        self.serve(fake.Session(meta_one_way()))
+        self.search()
+        self.proxy_says["/budget"] = {"used_last_hour": 9, "streak_started_at": "2026-11-10T11:55:00Z",
+                                      "streak_seconds": 250, "streak_resets_in": 140}
+        out = self.search(max_stops="NON_STOP")
+        self.assertEqual((out["sellers"], out["cost"], out["flights"][0]["price"]), ("all", 0, 82.13))
+
+    def test_joined_a_trip_the_metasearch_cannot_price_says_why(self):
+        for arguments, why in (({"currency": "ARS"}, "USD"), ({"origin": "AEP,COR"}, "one city")):
+            self.serve(fake.Session(meta_one_way()))
+            note = self.search(**arguments).get("note", "")
+            self.assertIn(why, note, arguments)
+
+    def test_joined_a_dearer_fare_with_a_bag_the_cheaper_does_not_confirm_stays(self):
+        self.google([row([SKY_JA], 80, 110)])
+        self.serve(fake.Session(meta_one_way(price=90, checked=True)))
+        rows = [r for r in self.search()["flights"] if r["out"]["flights"] == "JA3078"]
+        self.assertEqual([(r["price"], r["bags"]["checked"]) for r in rows], [(80, None), (90, 1)])
+
+
+    def test_google_only_dates_say_why_when_no_seller_time_is_known(self):
+        client.fetch = lambda url: page([row([leg("AR1400", "AEP", "MDZ", f"{d} 08:00", f"{d} 09:50", "Aerolíneas")],
+                                             100, 110) for d in days(url)])
+        self.proxy_says["/budget"] = {"used_last_hour": 3, "blocked_at": "2026-11-10T11:00:00Z"}
+        blocked = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02")
+        self.assertEqual((blocked["sellers"], blocked["all_sellers_in"]), ("some", None))
+        self.assertIn("for hours", blocked.get("note", ""))
+        self.proxy_says.clear()
+        self.serve(fake.Session(override={"/flights/pull/": fake.Response(status=500, text="")}))
+        failed = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02")
+        self.assertEqual((failed["sellers"], failed["all_sellers_in"], failed["cost"]), ("some", None, 1))
+        self.assertIn("did not answer", failed.get("note", ""))
+
+
+    def test_google_only_dates_with_missing_dates_still_say_why(self):
+        def fetch(url):
+            if "2027-03-02" in days(url):
+                raise TimeoutError("simulated")
+            return page([row([leg("AR1400", "AEP", "MDZ", f"{d} 08:00", f"{d} 09:50", "Aerolíneas")], 100, 110)
+                         for d in days(url)])
+        client.fetch = fetch
+        self.proxy_says["/budget"] = {"used_last_hour": 3, "blocked_at": "2026-11-10T11:00:00Z"}
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
+        self.assertEqual(out["missing_dates"], ["2027-03-02"])
+        self.assertIn("for hours", out.get("note", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()
