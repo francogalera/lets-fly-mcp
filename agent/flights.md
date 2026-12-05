@@ -50,7 +50,7 @@ Do not call the advisor tool: in a measured run it was over half the cost.
 
 The answer reads as one flight search, in the language of the request: every fare is a fare found. A flight that several searches or sellers return is one option with one price: its lowest fare, with that fare's link, bags and fees.
 
-It lists up to 3 options, from the cheapest to the most expensive among those that meet the request. Only one kind of option may go first out of that order: a nonstop or single-ticket option that costs at most 10% more than a cheaper one with stops or separate tickets, and the answer says why in a few words. Each option after the first earns its place by adding something for the trip: a nonstop, a single ticket, a carry-on included, another origin or airport.
+It lists at most 3 options, never more, from the cheapest to the most expensive among those that meet the request. Only one kind of option may go first out of that order: a nonstop or single-ticket option that costs at most 10% more than a cheaper one with stops or separate tickets, and the answer says why in a few words. Each option after the first earns its place by adding something the ones before it lack: a nonstop, a single ticket, a carry-on or checked bag included, another origin or airport. A dearer option that adds none of these stays out, even if one option is left; other departure times at the same price go in the same option, each with its link.
 
 For each option it gives:
 
