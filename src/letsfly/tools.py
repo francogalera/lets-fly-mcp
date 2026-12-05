@@ -419,7 +419,7 @@ def _dates(origin, destination, start_date, end_date, trip_days, adults, max_sto
     notes = []
     if found.missing:
         out["missing_dates"] = found.missing
-    elif not rows:
+    elif not rows and not found.note:
         notes.append("Every page loaded and none had fares for these dates")
     if found.note:
         notes.append(found.note)

@@ -1,10 +1,13 @@
 """search_flights on both sources written by hand: Google's page through client.fetch and the metasearch through its
 fake session, joined into one list."""
+import contextlib
+import io
+import json
 import unittest
 
 import fake_metasearch as fake
 from fake_pages import days, leg, page, row
-from letsfly import client, tools
+from letsfly import client, links, tools
 from test_metasearch import Base
 
 DAY = "2027-03-05"
@@ -214,7 +217,7 @@ class Joined(Base):
         self.assertIn("for hours", blocked.get("note", ""))
         self.proxy_says.clear()
         self.serve(fake.Session(override={"/flights/pull/": fake.Response(status=500, text="")}))
-        failed = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02")
+        failed = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
         self.assertEqual((failed["sellers"], failed["all_sellers_in"], failed["cost"]), ("some", None, 1))
         self.assertIn("did not answer", failed.get("note", ""))
 
@@ -230,6 +233,36 @@ class Joined(Base):
         out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
         self.assertEqual(out["missing_dates"], ["2027-03-02"])
         self.assertIn("for hours", out.get("note", ""))
+
+
+    def test_google_only_failed_google_page_says_what_is_missing_and_logs_the_error(self):
+        def down(url):
+            raise client.SearchUnreachable("connection reset")
+        client.fetch = down
+        self.serve(fake.Session(meta_one_way()))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            out = self.search()
+        self.assertEqual(([r["price"] for r in out["flights"]], out["sellers"]), ([82.13], "some"))
+        self.assertIn("the price reference may be missing; searching the same trip again in a few minutes", out["note"])
+        lines = err.getvalue().splitlines()
+        self.assertEqual([json.loads(line)["type"] for line in lines], ["google_connection"])
+        self.assertFalse([line for line in lines if links.LINE.fullmatch(line)])
+
+    def test_google_only_an_empty_sweep_says_no_seller_was_searched_live(self):
+        client.fetch = lambda url: page([])
+        self.serve(fake.Session(meta_one_way()))
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02")
+        self.assertNotIn("/flights/search", self.paths())
+        self.assertEqual(out.get("note"), "Every page loaded and none had fares for these dates, so no seller was "
+                                          "searched live: search_flights on a date asks every seller")
+        def one_fails(url):
+            if "2027-03-01" in days(url):
+                raise TimeoutError("simulated")
+            return page([])
+        client.fetch = one_fails
+        failed = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
+        self.assertEqual((failed["missing_dates"], failed.get("note")), (["2027-03-01"], None))
 
 
 if __name__ == "__main__":

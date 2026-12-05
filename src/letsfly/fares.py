@@ -1,5 +1,7 @@
 """Fares from both sources for one trip: Google Flights and the metasearch searched together, joined into one fare
 per itinerary, and the dates of a range confirmed live. tools.py shapes what comes out of here for the agent."""
+import json
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -166,11 +168,19 @@ def _unpriced(query):
     return "Fares from some sellers only: every seller takes one airport, or the airports of one city, per side"
 
 
-def _why_some(failed):
-    """Why some sellers only answered when no time for the rest is known: one failed, or the budget may be blocked."""
+def _why_some(failed, reference=False):
+    """Why some sellers only answered when no time for the rest is known: one failed, which a retry asks again (a
+    failed search is not cached), or the budget may be blocked."""
     if failed:
-        return "Some sellers did not answer, so a cheaper fare may be missing"
+        missing = "a cheaper fare and the price reference may be missing" if reference else "a cheaper fare may be missing"
+        return f"Some sellers did not answer, so {missing}; searching the same trip again in a few minutes may bring them"
     return "Some sellers are unavailable, usually for hours, so a cheaper fare may be missing"
+
+
+def _log(e):
+    """A source that failed while the reply still answers: its error on stderr, one JSON line, so it can be traced.
+    The line starts with {, so links.record never takes it for a link."""
+    print(json.dumps(errors.payload(e), ensure_ascii=False), file=sys.stderr, flush=True)
 
 
 def _live(legs, adults, cabin, round_trip):
@@ -201,6 +211,9 @@ def flights(query, max_stops, cabin, live):
     if result:
         fares += _offers(result["offers"], max_stops, query.airlines, query.window, query.return_window)
     google_failed = google_error is not None and not isinstance(google_error, NONE_FOUND)
+    for failed in (google_error if google_failed and fares else None, meta_error):
+        if failed is not None:
+            _log(failed)
     every = result is not None and meta_error is None and not google_failed
     notes = []
     if lost:
@@ -210,7 +223,7 @@ def flights(query, max_stops, cabin, live):
     if live and not legs:
         notes.append(_unpriced(query))
     elif live and not every and not pause:
-        notes.append(_why_some(meta_error or google_failed))
+        notes.append(_why_some(meta_error or google_failed, reference=google_failed))
     return Found(join(fares), shared, reference, result["matrix"] if result else [], cost, every, pause, notes,
                  google_error if not fares else None)
 
@@ -242,10 +255,15 @@ def dates(query, days, trip_days, adults, max_stops, live):
     out = Dates(sweep, missing)
     if trip:
         out.lowest, out.cost, out.every, out.pause, error = LIVE.submit(_confirm, trip, sweep, adults, max_stops).result()
+        if error:
+            _log(error)
         if not out.every and not out.pause:
             out.note = _why_some(error)
     elif live and sweep:
         out.note = _unpriced(query)
+    elif live and not missing:
+        out.note = ("Every page loaded and none had fares for these dates, so no seller was searched live: "
+                    "search_flights on a date asks every seller")
     return out
 
 
