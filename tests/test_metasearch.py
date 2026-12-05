@@ -68,12 +68,12 @@ class Search(Base):
     def test_key_has_one_leg_per_direction_without_leading_zeros(self):
         self.assertEqual(metasearch.key(TRIP), "EZE-MAD.14-4-2027.MAD-EZE.28-4-2027")
 
-    def test_it_polls_meta_every_3_s_until_final_then_pulls_once(self):
+    def test_it_polls_meta_every_half_second_until_final_then_pulls_once(self):
         result, cost = metasearch.search(TRIP, 1, "ECONOMY")
         self.assertEqual((cost, result["complete"]), (1, True))
         self.assertEqual(self.paths(), ["/graphql-cdn", "/flights/search"] + ["/flights/pull/s1/meta"] * 3
                          + ["/flights/rpull/s1"])
-        self.assertEqual(self.slept, [3, 3, 3])
+        self.assertEqual(self.slept, [0.5, 0.5, 0.5])
         self.assertEqual(self.session.calls[-1][1], {"v": "final"})
         self.assertEqual(self.searched(), {"s": "EZE-MAD.14-4-2027.MAD-EZE.28-4-2027", "countryCode": "AR",
                                            "numAdults": 1, "currency": "USD"})
@@ -82,7 +82,8 @@ class Search(Base):
         self.serve(fake.Session(versions=(4,)))
         result, _ = metasearch.search(TRIP, 1, "ECONOMY")
         self.assertFalse(result["complete"])
-        self.assertEqual(self.paths().count("/flights/pull/s1/meta"), 10)
+        self.assertEqual(self.paths().count("/flights/pull/s1/meta"), 60)
+        self.assertEqual(sum(self.slept), 30)
         self.assertEqual(len(result["offers"]), 3)
 
     def test_a_cabin_other_than_economy_goes_in_the_search(self):

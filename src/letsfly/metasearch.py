@@ -24,8 +24,8 @@ WEB = "https://www.turismocity.com.ar"
 PROFILE = "safari2601"
 TIMEOUT = 60
 PAGE_TIMEOUT = 5
-EVERY = 3  # the web polls meta every 0.5 s
-POLLS = 10  # 30 s: final came within 21 s in every search of the spike
+EVERY = 0.5
+POLLS = 60
 CACHE_FOR = timedelta(minutes=15)
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 SAFE_STREAK = 240
