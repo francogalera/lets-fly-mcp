@@ -200,21 +200,21 @@ class LostByTheFilter(Pages):
         partner = row([leg("BA175", "EZE", "BOS", "2026-12-10 09:00", "2026-12-10 21:00", "British Airways",
                            sold_as=("AA6936",))], 950, 720)
         client.fetch = lambda url: page([]) if filtered(url) else page([GLUED, REGIONAL, partner])
-        out = tools.search_flights("EZE", "BOS", OUT, airlines=["AA"])
+        out = tools.google_flights("EZE", "BOS", OUT, airlines=["AA"])
         self.assertEqual([r["out"]["flights"] for r in out["flights"]], ["AA900 AA4357"])
         self.assertEqual([r["out"]["flights"] for r in out["codeshares"]], ["BA175"])
         self.assertTrue(out["flights"][0]["price_other_seller"] and out["codeshares"][0]["price_other_seller"])
 
     def test_those_rows_also_respect_the_window(self):
         client.fetch = lambda url: page([]) if filtered(url) else page([NIGHT, GLUED])
-        rows = tools.search_flights("EZE", "BOS", OUT, departure_window="5-6")["flights"]
+        rows = tools.google_flights("EZE", "BOS", OUT, departure_window="5-6")["flights"]
         self.assertEqual([r["out"]["depart"] for r in rows], ["2026-12-10 05:50"])
         self.assertNotIn("price_other_seller", rows[0])
 
     def test_a_row_without_a_price_takes_the_one_of_the_same_flight_and_its_place(self):
         cheap, dear = jfk_lax("SQ25", "08:00", 1235), jfk_lax("SQ1", "09:00", 1300)
         client.fetch = lambda url: page([without_price(jfk_lax("SQ25", "08:00")), dear]) if filtered(url) else page([cheap])
-        rows = tools.search_flights("JFK", "LAX", OUT, airlines=["SQ"])["flights"]
+        rows = tools.google_flights("JFK", "LAX", OUT, airlines=["SQ"])["flights"]
         self.assertEqual([(r["out"]["flights"], r["price"], r.get("price_other_seller")) for r in rows],
                          [("SQ25", 1235, True), ("SQ1", 1300, None)])
 
@@ -225,7 +225,7 @@ class LostByTheFilter(Pages):
 
         def rows_with(plain):
             client.fetch = lambda url: page([without_price(trip("SQ327", 1))]) if filtered(url) else page([plain])
-            return tools.search_flights("FRA", "SIN", OUT, airlines=["SQ"])["flights"]
+            return tools.google_flights("FRA", "SIN", OUT, airlines=["SQ"])["flights"]
         self.assertEqual(rows_with(trip("SQ9", 500))[0]["price"], None)
         self.assertEqual(rows_with(trip("SQ327", 700))[0]["price"], 700)
 
@@ -233,7 +233,7 @@ class LostByTheFilter(Pages):
         client.fetch = lambda url: (page([BACK]) if 4 in directions(url)[0]
                                     else page([without_price(jfk_lax("AA9", "09:00"))]) if filtered(url)
                                     else page([jfk_lax("AA9", "09:00", 900)]))
-        row_out = tools.search_flights("JFK", "LAX", OUT, RETURN, airlines=["AA"])["flights"][0]
+        row_out = tools.google_flights("JFK", "LAX", OUT, RETURN, airlines=["AA"])["flights"][0]
         self.assertEqual((row_out["price"], row_out.get("price_other_seller")), (1530, None))
 
     def test_a_return_without_a_price_keeps_the_outbounds_warning(self):
@@ -241,7 +241,7 @@ class LostByTheFilter(Pages):
                                     if 4 in directions(url)[0]
                                     else page([without_price(jfk_lax("AA9", "09:00"))]) if filtered(url)
                                     else page([jfk_lax("AA9", "09:00", 900)]))
-        row_out = tools.search_flights("JFK", "LAX", OUT, RETURN, airlines=["AA"])["flights"][0]
+        row_out = tools.google_flights("JFK", "LAX", OUT, RETURN, airlines=["AA"])["flights"][0]
         self.assertEqual((row_out["price"], row_out["price_estimated"], row_out["price_other_seller"]), (900, True, True))
 
     def test_a_price_it_gets_back_counts_for_which_outbounds_expand(self):
@@ -258,23 +258,23 @@ class LostByTheFilter(Pages):
                 return page([*priced, without_price(jfk_lax("AA9", "09:00"))])
             return page([jfk_lax("AA9", "09:00", 900)])
         client.fetch = fetch
-        tools.search_flights("JFK", "LAX", OUT, RETURN, airlines=["AA"])
+        tools.google_flights("JFK", "LAX", OUT, RETURN, airlines=["AA"])
         self.assertEqual(len(pinned), 5)
         self.assertEqual(len([one for one in pinned if b"AA" in one and one.endswith(b"9")]), 1)
 
     def test_a_flight_the_other_page_does_not_have_stays_without_a_price(self):
         client.fetch = lambda url: page([without_price(jfk_lax("SQ25", "08:00"))]) if filtered(url) else page([jfk_lax("DL2", "08:00")])
-        rows = tools.search_flights("JFK", "LAX", OUT, airlines=["SQ"])["flights"]
+        rows = tools.google_flights("JFK", "LAX", OUT, airlines=["SQ"])["flights"]
         self.assertEqual([(r["out"]["flights"], r["price"], r.get("price_other_seller")) for r in rows], [("SQ25", None, None)])
 
     def test_a_price_the_filtered_page_has_is_not_replaced(self):
         client.fetch = lambda url: page([jfk_lax("AA1", "08:00", 1010)]) if filtered(url) else page([jfk_lax("AA1", "08:00", 1002)])
-        found = tools.search_flights("JFK", "LAX", OUT, airlines=["AA"])["flights"][0]
+        found = tools.google_flights("JFK", "LAX", OUT, airlines=["AA"])["flights"][0]
         self.assertEqual((found["price"], found.get("price_other_seller")), (1010, None))
 
     def test_an_empty_page_without_filters_changes_nothing(self):
         client.fetch = lambda url: page([jfk_lax("AA1", "08:00", 1010)]) if filtered(url) else "<html></html>"
-        self.assertEqual(tools.search_flights("JFK", "LAX", OUT, airlines=["AA"])["count"], 1)
+        self.assertEqual(tools.google_flights("JFK", "LAX", OUT, airlines=["AA"])["count"], 1)
 
 
 class UnknownAirlineCode(Pages):
@@ -371,7 +371,7 @@ class CodesharesInResult(Pages):
 
     def test_without_airlines_nothing_comes_apart(self):
         client.fetch = lambda url: page([british("BA175", 1000), american("AA103", 1100)])
-        out = tools.search_flights("LHR", "JFK", OUT)
+        out = tools.google_flights("LHR", "JFK", OUT)
         self.assertEqual(out["count"], 2)
         self.assertFalse({"codeshares", "codeshares_total"} & out.keys())
         self.assertFalse([r for r in out["flights"] if "sold_as" in r["out"]])
@@ -427,18 +427,15 @@ class CodesharesInResult(Pages):
         self.assertEqual([r["price"] for r in out["codeshares"]], [700, 1500, 710])
         self.assertEqual(out["codeshares_total"], 4)
 
-    def test_limit_and_links_count_in_each_list(self):
+    def test_limit_counts_the_other_lines_and_every_row_links(self):
         own = [american(f"AA{n}", 1000 + n, f"2026-12-10 1{n}:00") for n in range(3)]
-        partners = [british(f"BA{n}", 900 + n, departs=f"2026-12-10 0{n}:00") for n in range(3)]
+        partners = [british(f"BA{n}", 900 + n, departs=f"2026-12-10 0{n}:00") for n in range(4)]
         client.fetch = lambda url: page(own + partners)
-        out = tools.search_flights("LHR", "JFK", OUT, airlines=["AA"], limit=2)
-        self.assertEqual((len(out["flights"]), len(out["codeshares"])), (2, 2))
-        for rows in (out["flights"], out["codeshares"]):
-            self.assertTrue(all(r.get("link") for r in rows))
-        out = tools.search_flights("LHR", "JFK", OUT, airlines=["AA"], limit=3)
-        self.assertEqual([bool(r.get("link")) for r in out["codeshares"]], [True, True, False])
-        out = tools.search_flights("LHR", "JFK", OUT, airlines=["AA"], limit=3, all_links=True)
-        self.assertEqual([bool(r.get("link")) for r in out["codeshares"]], [True, True, True])
+        out = tools.search_flights("LHR", "JFK", OUT, airlines=["AA"], limit=1)
+        self.assertEqual((len(out["flights"]), len(out["others"]), out["others_total"], len(out["codeshares"])),
+                         (1, 1, 2, 3))
+        self.assertTrue(all(r.get("link") for r in out["flights"] + out["codeshares"]))
+        self.assertTrue(out["others"][0].split(" | ")[-1].startswith("http"))
 
 
 def jfk_lax(flight, departs, price=200, sold_as=()):
@@ -464,6 +461,69 @@ def honoring(url, fields=(6, 8)):
     if 8 in fields and 8 in first:
         rows = [MORNING]
     return page(rows)
+
+
+PARTNER_AR = row([leg("DL100", "EZE", "BOS", "2026-12-10 09:00", "2026-12-10 19:00", "Delta", sold_as=("AR7100",))],
+                 900, 600)
+FLOWN_AR = row([leg("DL200", "EZE", "BOS", "2026-12-10 11:00", "2026-12-10 21:00", "Delta", "Aerolíneas Argentinas")],
+               910, 600)
+BACK_LATE = row([leg("AA955", "BOS", "EZE", "2026-12-20 08:00", "2026-12-20 22:30", "American")], 1400, 800)
+
+
+class Constraints(Pages):
+    """The constraints Google's URL does not carry, checked on every row of both directions before the outbounds are
+    pinned."""
+
+    def search(self, rows, **arguments):
+        client.fetch = lambda url: page(rows)
+        return tools.google_flights("EZE", "BOS", OUT, **arguments)
+
+    def flown(self, out, direction="out"):
+        return sorted(r[direction]["flights"] for r in out.get("flights", []))
+
+    def test_avoid_airlines_drops_a_leg_it_sells_sells_as_or_flies(self):
+        out = self.search([REGIONAL, NIGHT, PARTNER_AR, FLOWN_AR], avoid_airlines=["AR"])
+        self.assertEqual(self.flown(out), ["AA900 AA4357"])
+
+    def test_a_leg_without_a_name_does_not_make_its_code_a_name(self):
+        nameless = row([leg("AR1", "EZE", "BOS", "2026-12-10 06:00", "2026-12-10 16:00", "")], 700, 600)
+        arajet = row([leg("XY100", "EZE", "BOS", "2026-12-10 08:00", "2026-12-10 18:00", "Xy", "Arajet")], 750, 600)
+        self.assertEqual(self.flown(self.search([nameless, arajet], avoid_airlines=["AR"])), ["XY100"])
+
+    def test_arrival_window_reads_the_arrival_of_the_last_leg(self):
+        self.assertEqual(self.flown(self.search([REGIONAL, NIGHT, GLUED], arrival_window="6-9")),
+                         ["AA900 AA4357", "AR1300 DL2100"])
+
+    def test_max_hours_caps_each_direction(self):
+        self.assertEqual(self.flown(self.search([REGIONAL, NIGHT, GLUED], max_hours=14)), ["AA900 AA4357"])
+
+    def test_max_layover_hours_caps_every_layover(self):
+        self.assertEqual(self.flown(self.search([REGIONAL, NIGHT, GLUED], max_layover_hours=2)), ["AA900 AA4357"])
+
+    def test_single_ticket_drops_separate_tickets(self):
+        self.assertEqual(self.flown(self.search([REGIONAL, NIGHT, GLUED], single_ticket=True)),
+                         ["AA900 AA4357", "AR1300 DL2100"])
+
+    def test_the_return_constraints_read_the_return(self):
+        client.fetch = round_trip([REGIONAL], [BACK, BACK_LATE])
+        out = tools.google_flights("EZE", "BOS", OUT, RETURN, return_arrival_window="20-23", max_hours=14)
+        self.assertEqual(self.flown(out, "back"), ["AA955"])
+        out = tools.google_flights("EZE", "BOS", OUT, RETURN, max_hours=14)
+        self.assertEqual(self.flown(out, "back"), ["AA953", "AA955"])
+
+    def test_an_outbound_that_fails_is_not_pinned(self):
+        cheaper = [row([leg(f"AR{1310 + i}", "EZE", "BOS", f"2026-12-10 0{i}:00", f"2026-12-10 1{i}:00",
+                            "Aerolíneas Argentinas")], 500 + i, 600) for i in range(5)]
+        client.fetch = round_trip(cheaper + [REGIONAL], [BACK])
+        out = tools.google_flights("EZE", "BOS", OUT, RETURN, avoid_airlines=["AR"])
+        self.assertEqual(self.flown(out), ["AA900 AA4357"])
+
+    def test_each_constraint_names_its_parameter(self):
+        cases = ({"avoid_airlines": ["A"]}, {"arrival_window": "tarde"}, {"return_arrival_window": "18-23"},
+                 {"max_hours": 0}, {"max_layover_hours": 0})
+        for arguments in cases:
+            with self.subTest(arguments):
+                self.assertEqual(self.search([REGIONAL], **arguments)["error"]["param"], next(iter(arguments)))
 
 
 class FiltersReachGoogle(Pages):

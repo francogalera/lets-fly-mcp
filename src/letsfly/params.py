@@ -23,11 +23,13 @@ CURRENCIES = frozenset((
 
 
 def flight_search(origin, destination, date, return_date, max_stops, airlines, window, return_window, adults, cabin,
-                  currency) -> Search:
+                  currency, avoid=None, arrive=None, return_arrive=None, max_hours=None, max_layover_hours=None,
+                  single_ticket=False) -> Search:
     """The Search for search_flights; raises the first problem found, in the order of the parameters."""
     origins, destinations = airports.resolve(origin, "origin"), airports.resolve(destination, "destination")
     codes = airline_codes(airlines)
     hours, return_hours = departure_window(window), departure_window(return_window, "return_window")
+    limits = constraints(avoid, arrive, return_arrive, max_hours, max_layover_hours, single_ticket)
     dates = [_segment_date(date, origins, destinations, "date")]
     if return_date:
         dates.append(_segment_date(return_date, destinations, origins, "return_date"))
@@ -36,8 +38,18 @@ def flight_search(origin, destination, date, return_date, max_stops, airlines, w
                                   "return_date")
     elif return_hours:
         raise ValidationError("The return window needs a return date", "return_window")
+    elif limits["return_arrive"]:
+        raise ValidationError("The return arrival window needs a return date", "return_arrival_window")
     return Search(origins, destinations, dates, STOPS[max_stops], SEATS[cabin], adults, codes, hours,
-                  parse_currency(currency), return_hours)
+                  parse_currency(currency), return_hours, **limits)
+
+
+def constraints(avoid, arrive, return_arrive, max_hours, max_layover_hours, single_ticket):
+    """The Search fields of the constraints no URL carries, checked in the order of the parameters."""
+    return {"avoid": airline_codes(avoid, "avoid_airlines"), "arrive": departure_window(arrive, "arrival_window"),
+            "return_arrive": departure_window(return_arrive, "return_arrival_window"),
+            "max_minutes": _minutes(max_hours, "max_hours"), "max_layover": _minutes(max_layover_hours, "max_layover_hours"),
+            "single_ticket": bool(single_ticket)}
 
 
 def date_search(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency):
@@ -64,20 +76,29 @@ def date_search(origin, destination, start_date, end_date, trip_days, adults, ma
     return search, [start + timedelta(days=n) for n in range((end - start).days + 1)]
 
 
-def airline_codes(codes):
+def airline_codes(codes, param="airlines"):
     if not codes:
         return set()
     tokens = [token.strip().upper() for item in codes for token in re.split(r"[,\s]+", item) if token.strip()]
     if not tokens:
-        raise ParseError(f"No airline code in {codes!r}", "airlines")
+        raise ParseError(f"No airline code in {codes!r}", param)
     for code in tokens:
         if not re.fullmatch(r"[A-Z0-9]{2}", code):
-            raise ParseError(f"'{code}' is not an airline code: two letters or digits, as AR or LA", "airlines")
+            raise ParseError(f"'{code}' is not an airline code: two letters or digits, as AR or LA", param)
     return set(tokens)
 
 
+def _minutes(hours, param):
+    """A cap given in hours, as minutes; None when not given."""
+    if hours is None:
+        return None
+    if hours <= 0:
+        raise ValidationError(f"{param} has to be more than 0 hours", param)
+    return round(hours * 60)
+
+
 def departure_window(window, param="departure_window"):
-    """(earliest, latest) departure hour from "6-20"; reversed hours are swapped."""
+    """(earliest, latest) hour from "6-20", departure or arrival; reversed hours are swapped."""
     if not window:
         return None
     try:

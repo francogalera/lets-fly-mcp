@@ -27,7 +27,7 @@ Each search command takes `--json`, which prints what the agent gets.
 
 ## Tools
 
-- `search_flights`: flights on a date, a round trip or a multi-city trip, from Google Flights and the metasearch in one list. Each itinerary shows once, at its lowest fare, with where to buy it, bags and fees, layovers, separate tickets and a summary per airline and stops.
+- `search_flights`: flights on a date, a round trip or a multi-city trip, from Google Flights and the metasearch in one list. Each itinerary shows once, at its lowest fare. The reply picks up to 3 options in full, with where to buy each, bags and fees, layovers and separate tickets: the cheapest, then each that adds a nonstop, a single ticket, a bag or another airport, with its other times at the same fare. The other itineraries come one line each, with the lowest fare per airline and stops. An airline to avoid, arrival hours, the longest trip or layover and a single ticket filter before the options are picked.
 - `cheapest_dates`: the lowest fare for each departure date in a range of up to 93 days, with live fares from every seller on the 5 most promising dates.
 - `find_airports`: airports by code, city (Spanish names too) or name; a city code lists all its airports.
 
@@ -80,17 +80,15 @@ Commands:
     flights image                                  tag of the core image, which follows its code
     flights images                                 tags of both images
 
-To work on a clone, which needs git too, run its `./install.sh`: it builds both images and installs the checkout as a stable version. `flights update --from .` installs a checkout to try a branch: each try replaces the last one, and rollback returns to the version you were on before trying.
-
 ### Tests
 
-`flights test` runs offline. A few `ds:1` rows written by hand pin the decode: the pair price, the operator, the bags, the airport change, `overnight`, `self_transfer` and `price_reference`; metasearch answers written by hand pin its flow, its decoder, blocks, the cache and the budget. The output of the 3 tools and every error kind are checked against the published schemas, which `flights selftest` also does with live replies.
+`flights test` runs offline, against Google pages and metasearch answers written by hand. It checks the decoding, the metasearch flow, the cache and the budget, and that the 3 tools' replies and every error match their published schemas. `flights selftest` checks the same schemas on live replies.
 
-Every PR runs `flights test` on GitHub Actions, and main only takes changes through a PR that passed it. The repository admin can bypass this.
+Every PR runs `flights test` on GitHub Actions, and main only takes changes from a PR that passed it.
 
 ### Releases
 
-`gh workflow run release.yml -f version=vX.Y.Z` builds both images on amd64 and arm64 and runs `flights test` and `flights selftest --no-filters` on each. Only then does it push those same images and publish the release with their digests. The release skips the filter checks, which test Google rather than the image, and retries the selftest once after two minutes, since Google throttles shared runner IPs. For the filter checks, run `flights selftest` or `flights audit filters` locally.
+Every release is built for amd64 and arm64, and is published only after `flights test` and `flights selftest --no-filters` pass on both, with the digests of the images that passed. To publish one: `gh workflow run release.yml -f version=vX.Y.Z`. The filter checks test Google, not the image, so run them on your machine with `flights selftest` or `flights audit filters`.
 
 ## Credits
 

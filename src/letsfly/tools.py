@@ -54,6 +54,9 @@ class Bags(TypedDict):
 
 
 Fee = Annotated[float | Literal["included"], "included in the fare, or the fee the seller quotes in USD; missing when it does not say"]
+Adds = Literal["nonstop", "single_ticket", "carry_on", "checked_bag", "other_airport"]
+
+TIMES = 5
 
 
 class Flight(TypedDict):
@@ -73,6 +76,9 @@ class Flight(TypedDict):
     price_other_seller: NotRequired[Annotated[bool, "The price comes from the search without airlines, maybe another seller's"]]
     self_transfer: NotRequired[Annotated[bool, "Separate tickets: a missed connection is the traveller's problem"]]
     link: NotRequired[Annotated[str, "Short local link to this row's booking page"]]
+    adds: NotRequired[Annotated[list[Adds], "What this option has that the cheaper ones lack; missing on the first"]]
+    times: NotRequired[Annotated[list[str], f"Other times at this fare, seller, bags and airports, each its own option: up to {TIMES}, one line each, every direction's depart > arrive, flights, hours and layovers, then the link"]]
+    times_total: NotRequired[Annotated[int, "How many other times there are, listed or not"]]
 
 
 PriceHistory = TypedDict("PriceHistory", {
@@ -169,6 +175,11 @@ class AirlineLowest(TypedDict):
     two_plus_stops: NotRequired[Annotated[float, "Its lowest fare with 2 stops or more"]]
 
 
+LINE = ("price | airlines | seller and site | bags carry-on/checked (? unknown) | each direction: route, flights, depart > "
+        "arrive, hours, layovers with minutes, overnight and airport change, operated by | fees, price notes, separate "
+        "tickets | link")
+
+
 class Summary(TypedDict):
     by_airline: NotRequired[Annotated[list[AirlineLowest], "Lowest fares per airline and stops over the whole result, before the filters, cheapest airline first, up to 5"]]
     cheapest_nonstop: NotRequired[Annotated[int, "Index in flights of the cheapest with no layovers"]]
@@ -180,9 +191,11 @@ class Summary(TypedDict):
 
 class FlightsResult(TypedDict):
     currency: Currency
-    count: Annotated[int, "Rows in flights"]
-    flights: Annotated[list[Flight], "One row per itinerary at its lowest fare: the cheapest of each distinct outbound first, then the rest, cheapest first; rows the summary points to come after the limit"]
-    summary: Annotated[Summary, "What to compare without searching again"]
+    count: Annotated[int, "Options in flights"]
+    flights: Annotated[list[Flight], "Up to 3 options, one itinerary each at its lowest fare: the cheapest, then each that adds something (adds)"]
+    others: Annotated[list[str], f"Every other itinerary, cheapest first, up to limit, one line each: {LINE}"]
+    others_total: Annotated[int, "Itineraries outside flights, lines or not"]
+    by_airline: NotRequired[Annotated[list[AirlineLowest], "Lowest fares per airline and stops over the whole result, before the filters but without avoid_airlines, cheapest airline first, up to 5"]]
     codeshares: NotRequired[Annotated[list[dict], "Up to 3 rows like flights', with a partner's flight the airlines asked for also sell"]]
     codeshares_total: NotRequired[Annotated[int, "How many such rows the search found"]]
     note: NotRequired[Annotated[str, "Why some fares are missing"]]
@@ -276,9 +289,9 @@ def _google_row(trip, query, currency, link, shared_with=frozenset()):
     return row
 
 
-def _flight_rows(trips, query, currency, limit, all_links, shared_with=frozenset()):
+def _flight_rows(trips, query, currency, limit, shared_with=frozenset()):
     trips = fares.varied(sorted(trips, key=lambda f: fares.priced(f).price or float("inf")))[:limit]
-    return [_google_row(trip, query, currency, all_links or index < 2, shared_with) for index, trip in enumerate(trips)]
+    return [_google_row(trip, query, currency, True, shared_with) for trip in trips]
 
 
 @tool()
@@ -292,39 +305,50 @@ def search_flights(
     airlines: Annotated[list[str] | None, "Only these airlines, IATA codes (AR, DM); partners' flights they also sell come apart in codeshares"] = None,
     departure_window: Annotated[str | None, "Hours the outbound may leave, for example 6-20, up to 20:59; the return is not filtered"] = None,
     return_window: Annotated[str | None, "Hours the return may leave, for example 18-23, up to 23:59; needs return_date"] = None,
+    avoid_airlines: Annotated[list[str] | None, "Leave out every itinerary with a leg these airlines sell or fly, IATA codes"] = None,
+    arrival_window: Annotated[str | None, "Hours the outbound may arrive, local, for example 6-14, up to 14:59"] = None,
+    return_arrival_window: Annotated[str | None, "Hours the return may arrive, local; needs return_date"] = None,
+    max_hours: Annotated[float | None, "Longest each direction may take, in hours"] = None,
+    max_layover_hours: Annotated[float | None, "Longest any layover may take, in hours"] = None,
+    single_ticket: Annotated[bool, "Leave out itineraries on separate tickets"] = False,
     adults: Annotated[int, Range(1, 9)] = 1,
     cabin: Literal["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] = "ECONOMY",
     currency: CurrencyCode = "USD",
-    limit: Annotated[int, Range(1, 20)] = 5,
-    all_links: Annotated[bool, "Booking link on every row; by default only the first 2 rows of google.com carry one"] = False,
+    limit: Annotated[int, Range(0, 20), "Lines in others"] = 3,
 ) -> FlightsResult:
-    """Flights on one date, or round trips with return_date, from every seller: one row per itinerary at its lowest
-    fare, the cheapest of each distinct outbound first, then by price. price: for all adults, on a round trip for the
-    pair (price_estimated: the outbound's; price_other_seller: maybe not the airline's, say so). null bags: not
-    reported. self_transfer: separate tickets. AEP/EZE in route and change_of_airport: the next leg leaves from another
-    airport. overnight: touches 00:00 to 05:00. operated_by: who flies a leg when not the seller. codeshares: up to 3
-    rows with a partner's flight the airlines also sell (number in sold_as): always mention them, apart. summary:
-    never search again to filter or sort. price_reference: typical, low to high, in price's terms. No flights: an
-    error that says why."""
+    """Flights on one date, or round trips with return_date, from every seller. flights: up to 3 options, cheapest
+    first, each after the first adding what the cheaper ones lack (adds), other times at that fare in times; others:
+    the rest, one line each. price: for all adults, on a round trip for the pair (price_estimated: the outbound's;
+    price_other_seller: maybe not the airline's, say so). null bags: not reported. self_transfer: separate tickets.
+    AEP/EZE in route and change_of_airport: the next leg leaves from another airport. overnight: touches 00:00 to 05:00.
+    operated_by: who flies a leg when not the seller. codeshares: up to 3 rows with a partner's flight the airlines also
+    sell (number in sold_as): always mention them, apart. A constraint goes in its parameter, never in a second search.
+    price_reference: typical, low to high, in price's terms. No flights: an error that says why."""
+    constraints = (avoid_airlines, arrival_window, return_arrival_window, max_hours, max_layover_hours, single_ticket)
     if next_legs:
         return _multi_city(origin, destination, date, return_date, next_legs, max_stops, airlines, departure_window,
-                           return_window, adults, cabin, currency, limit)
+                           return_window, adults, cabin, currency, limit, constraints)
     return _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window, adults,
-                   cabin, currency, limit, all_links, live=True)
+                   cabin, currency, limit, live=True, constraints=constraints)
 
 
 @replies
 def google_flights(origin, destination, date, return_date=None, max_stops="ANY", airlines=None, departure_window=None,
-                   return_window=None, adults=1, cabin="ECONOMY", currency="USD", limit=5, all_links=False):
-    """search_flights on Google alone, spending no metasearch search: the audit checks Google's own data."""
+                   return_window=None, adults=1, cabin="ECONOMY", currency="USD", limit=5, avoid_airlines=None,
+                   arrival_window=None, return_arrival_window=None, max_hours=None, max_layover_hours=None,
+                   single_ticket=False):
+    """search_flights on Google alone, spending no metasearch search, every row in flights up to limit: the audit
+    checks Google's own data."""
     return _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window,
-                   adults, cabin, currency, limit, all_links, live=False)
+                   adults, cabin, currency, limit, live=False,
+                   constraints=(avoid_airlines, arrival_window, return_arrival_window, max_hours, max_layover_hours,
+                                single_ticket))
 
 
 def _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window, adults, cabin,
-            currency, limit, all_links, live):
+            currency, limit, live, constraints=()):
     query = params.flight_search(origin, destination, date, return_date, max_stops, airlines, departure_window,
-                                 return_window, adults, cabin, currency)
+                                 return_window, adults, cabin, currency, *constraints)
     found = fares.flights(query, max_stops, cabin, live)
     if found.error:
         if found.cost:
@@ -332,39 +356,51 @@ def _search(origin, destination, date, return_date, max_stops, airlines, departu
         raise found.error
     extra = {}
     if found.shared:
-        extra["codeshares"] = _flight_rows(found.shared, query, query.currency, min(limit, CODESHARE_ROWS), all_links,
-                                           query.airlines)
+        extra["codeshares"] = _flight_rows(found.shared, query, query.currency, CODESHARE_ROWS, query.airlines)
         extra["codeshares_total"] = len(found.shared)
-    return _reply(found, query, query.currency, limit, all_links, extra)
+    return _reply(found, query, query.currency, limit, extra, every=not live, avoid=query.avoid)
 
 
 def _multi_city(origin, destination, date, return_date, next_legs, max_stops, airlines, departure_window,
-                return_window, adults, cabin, currency, limit):
+                return_window, adults, cabin, currency, limit, constraints=()):
     """A multi-city trip, which only the metasearch prices as one."""
     legs = _meta_legs(origin, destination, date, return_date, next_legs)
     codes, hours = params.airline_codes(airlines), params.departure_window(departure_window)
+    limits = models.Search([], [], [], **params.constraints(*constraints)) if constraints else None
     if return_window:
         raise ValidationError("The return window needs a return date", "return_window")
+    if limits and limits.return_arrive:
+        raise ValidationError("The return arrival window needs a return date", "return_arrival_window")
     if params.parse_currency(currency) != "USD":
         raise ValidationError("A multi-city trip prices in USD", "currency")
-    found = fares.multi_city(legs, adults, cabin, max_stops, codes, hours)
+    found = fares.multi_city(legs, adults, cabin, max_stops, codes, hours, limits)
     if found.error:
         if found.cost:
             return errors.result(found.error) | {"cost": found.cost}
         raise found.error
-    return _reply(found, None, "USD", limit, True)
+    return _reply(found, None, "USD", limit, avoid=limits.avoid if limits else frozenset())
 
 
-def _reply(found, query, currency, limit, all_links, extra=None):
-    """The rows, summary, notes and sellers of one search's fares; extra (the codeshares) goes before the notes."""
-    picked, summary = fares.chosen(found.fares, limit)
-    rows, linked = [], 0
-    for fare in picked:  # a Google row names no seller, so its link is where to buy: the first 2 carry one
-        rows.append(_joined_row(fare, query, currency, all_links or (fare.offer is None and linked < 2)))
-        linked += fare.offer is None
+def _reply(found, query, currency, limit, extra=None, every=False, avoid=frozenset()):
+    """The options, the other lines, notes and sellers of one search's fares; extra (the codeshares) goes before the
+    notes. every: each row in flights up to limit, for the audit."""
+    def full(fare):
+        return _joined_row(fare, query, currency, True)
+    if every:
+        rows = [full(f) for f in sorted(found.fares, key=lambda f: (f.price is None, f.price or 0))[:limit]]
+        out = {"currency": currency, "count": len(rows), "flights": rows}
+    else:
+        picked, rest = fares.options(found.fares)
+        rows = []
+        for fare, adds, times in picked:
+            row = full(fare) | ({"adds": adds} if adds else {})
+            rows.append(row | ({"times": [_time(full(t)) for t in times[:TIMES]], "times_total": len(times)}
+                               if times else {}))
+        out = {"currency": currency, "count": len(rows), "flights": rows,
+               "others": [_line(full(f)) for f in rest[:limit]], "others_total": len(rest)}
     if found.matrix:
-        summary = {"by_airline": _by_airline(found.matrix)} | summary
-    out = {"currency": currency, "count": len(rows), "flights": rows, "summary": summary} | (extra or {})
+        out["by_airline"] = _by_airline(found.matrix, avoid)
+    out |= extra or {}
     if found.notes:
         out["note"] = ". ".join(found.notes)
     if found.reference:
@@ -378,6 +414,39 @@ def _joined_row(fare, query, currency, link):
     if fare.offer is None:
         return _google_row(fare.trip, query, currency, link)
     return {"site": None} | _meta_row(fare.offer)
+
+
+def _layovers(d):
+    """A direction's layovers as they read in a line, or nothing without one."""
+    stops = [f"{x['airport']} {x['minutes']} min" + " overnight" * bool(x.get("overnight"))
+             + " airport change" * bool(x.get("change_of_airport")) for x in d["layovers"]]
+    return f", layovers {', '.join(stops)}" if stops else ""
+
+
+def _time(row):
+    """Another time of an option as one line: each direction's times, flights, hours and layovers, then the link."""
+    directions = [row["out"], *([row["back"]] if "back" in row else []), *row.get("more", [])]
+    text = " ; ".join(f"{d['depart']} > {d['arrive']} {d['flights']} {d['hours']} h{_layovers(d)}" for d in directions)
+    return text + (f" | {row['link']}" if "link" in row else "")
+
+
+def _line(row):
+    """One row as one line, in the order LINE gives."""
+    def bags(n):
+        return "?" if n is None else str(n)
+
+    def direction(d):
+        text = f"{d['route']} {d['flights']} {d['depart']} > {d['arrive']} {d['hours']} h"
+        flown = [f"{flight} by {who}" for flight, who in (d.get("operated_by") or {}).items()]
+        return text + _layovers(d) + (f", operated {', '.join(flown)}" if flown else "")
+    price = "?" if row["price"] is None else f"{row['price']:.2f}"
+    who = " ".join(x for x in (row.get("seller"), row.get("site")) if x) or "?"
+    parts = [price, row["airlines"], who, f"bags {bags(row['bags']['carry_on'])}/{bags(row['bags']['checked'])}",
+             " ; ".join(direction(d) for d in [row["out"], *([row["back"]] if "back" in row else []), *row.get("more", [])])]
+    notes = [f"{name.replace('_', ' ')} {row[name]}" for name in ("bag_fee", "changes", "refunds") if name in row]
+    notes += ["price estimated"] * bool(row.get("price_estimated")) + ["price maybe another seller's"] * bool(
+        row.get("price_other_seller")) + ["separate tickets"] * bool(row.get("self_transfer"))
+    return " | ".join(parts + ([", ".join(notes)] if notes else []) + ([row["link"]] if "link" in row else []))
 
 
 @tool()
@@ -545,11 +614,12 @@ def _meta_row(offer):
     return row
 
 
-def _by_airline(matrix):
-    """The metasearch's own table: per airline, the lowest fare and the lowest with 0, 1 and 2 or more stops."""
+def _by_airline(matrix, avoid=frozenset()):
+    """The metasearch's own table: per airline, the lowest fare and the lowest with 0, 1 and 2 or more stops; an
+    avoided airline stays out, so it is never offered."""
     rows = []
     for entry in matrix:
-        if not isinstance(entry, dict) or not isinstance(entry.get("lowestprice"), int | float):
+        if not isinstance(entry, dict) or not isinstance(entry.get("lowestprice"), int | float) or entry.get("id") in avoid:
             continue
         stops = [(s or {}).get("price") if isinstance(s, dict) else None for s in (entry.get("stops") or [])]
         two_plus = [p for p in stops[2:] if isinstance(p, int | float)]

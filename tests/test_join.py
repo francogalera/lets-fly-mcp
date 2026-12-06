@@ -7,7 +7,8 @@ import unittest
 
 import fake_metasearch as fake
 from fake_pages import days, leg, page, row
-from letsfly import client, links, tools
+from test_decode import GLUED, NIGHT, REGIONAL
+from letsfly import client, decode, fares, links, tools
 from test_metasearch import Base
 
 DAY = "2027-03-05"
@@ -99,7 +100,7 @@ class Joined(Base):
 
     def test_seller_and_site_on_every_row_null_when_unknown(self):
         self.serve(fake.Session(meta_one_way(url=None)))
-        rows = self.search(all_links=True)["flights"]
+        rows = self.search()["flights"]
         self.assertEqual([(r.get("seller", "missing"), r.get("site", "missing"), "link" in r) for r in rows],
                          [("JetSMART", None, False), (None, "google.com", True)])
 
@@ -181,11 +182,13 @@ class Joined(Base):
         return fake.body([fake.itinerary([fake.segment([fake.flight(code, "AEP", "MDZ", f"{DAY} {up}", f"{DAY} {down}")],
                                                        110)], [("JetSMART", price)]) for code, up, down, price in flights])
 
-    def test_joined_the_first_two_google_rows_link_wherever_they_land(self):
+    def test_joined_every_option_and_line_carries_its_link(self):
         self.google([row([SKY_AR], 120, 110, carry_on=1, checked=1)])
         self.serve(fake.Session(self.two_cheaper_metasearch_fares()))
-        rows = self.search()["flights"]
-        self.assertEqual([(r["out"]["flights"], "link" in r) for r in rows], [("JA3078", True), ("JA3080", True), ("AR1400", True)])
+        out = self.search()
+        self.assertEqual([(r["out"]["flights"], "link" in r) for r in out["flights"]], [("JA3078", True), ("AR1400", True)])
+        line, = out["others"]
+        self.assertEqual((line.split(" | ")[4].split()[1], line.split(" | ")[-1][:4]), ("JA3080", "http"))
 
     def test_joined_a_trip_in_the_cache_answers_every_seller_while_paused(self):
         self.serve(fake.Session(meta_one_way()))
@@ -263,6 +266,134 @@ class Joined(Base):
         client.fetch = one_fails
         failed = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
         self.assertEqual((failed["missing_dates"], failed.get("note")), (["2027-03-01"], None))
+
+
+def fare(legs, price, carry_on=0, checked=0, self_transfer=False):
+    """One joined fare of Google's, one Itinerary per direction: legs is a list of leg lists."""
+    trips = [decode.itinerary(row(direction, price, 120, carry_on, checked, self_transfer)) for direction in legs]
+    return fares.Fare(trips, price, carry_on, checked, trip=trips[0] if len(trips) == 1 else tuple(trips))
+
+
+def via(code, origin, destination, departs):
+    """A one-stop direction through COR, leaving at departs (HH:MM) on DAY."""
+    hour = int(departs[:2])
+    return [leg(code, origin, "COR", f"{DAY} {departs}", f"{DAY} {hour + 1:02d}:30", "JetSMART"),
+            leg(code[:2] + str(int(code[2:]) + 1), "COR", destination, f"{DAY} {hour + 3:02d}:00",
+                f"{DAY} {hour + 4:02d}:00", "JetSMART")]
+
+
+def direct(code, origin, destination, departs):
+    hour = int(departs[:2])
+    return [leg(code, origin, destination, f"{DAY} {departs}", f"{DAY} {hour + 2:02d}:00", "JetSMART")]
+
+
+class Lines(Base):
+    def setUp(self):
+        super().setUp()
+        self.real_fetch = client.fetch
+
+    def tearDown(self):
+        client.fetch = self.real_fetch
+        super().tearDown()
+
+    def test_a_line_carries_layovers_and_flags(self):
+        cheapest = row([leg("AA1", "EZE", "BOS", "2026-12-10 06:00", "2026-12-10 16:00", "American")], 700, 600, carry_on=1)
+        client.fetch = lambda url: page([REGIONAL, NIGHT, cheapest])
+        self.serve(fake.Session(fake.EMPTY))
+        out = tools.search_flights("EZE", "BOS", "2026-12-10")
+        self.assertEqual([" | ".join(line.split(" | ")[:-1]) for line in out["others"]], [
+            "845.00 | Aerolíneas Argentinas, Delta | google.com | bags 1/? | EZE-JFK/LGA-BOS AR1300 DL2100 "
+            "2026-12-10 19:40 > 2026-12-11 08:20 14.7 h, layovers JFK 170 min overnight airport change",
+            "980.00 | American | google.com | bags 1/0 | EZE-JFK-BOS AA900 AA4357 2026-12-10 22:00 > 2026-12-11 09:40 "
+            "13.7 h, layovers JFK 105 min, operated AA4357 by Republic Airways as American Eagle"])
+        self.assertTrue(all(line.split(" | ")[-1].startswith("http") for line in out["others"]))
+
+    def test_times_are_lines_up_to_5_with_their_total(self):
+        same = [row([leg(f"AA{n}", "EZE", "BOS", f"2026-12-10 0{n}:00", f"2026-12-10 1{n}:00", "American")], 700, 600)
+                for n in range(7)]
+        client.fetch = lambda url: page(same)
+        self.serve(fake.Session(fake.EMPTY))
+        option, = tools.search_flights("EZE", "BOS", "2026-12-10")["flights"]
+        self.assertEqual((len(option["times"]), option["times_total"]), (5, 6))
+        self.assertTrue(option["times"][0].startswith("2026-12-10 01:00 > 2026-12-10 11:00 AA1 10.0 h | http"))
+
+    def test_a_time_says_its_own_hours_and_layover_lengths(self):
+        def via_mia(n, connect):
+            return row([leg(f"AA{n}", "EZE", "MIA", "2026-12-10 06:00", "2026-12-10 14:00", "American"),
+                        leg(f"AA{n + 1}", "MIA", "BOS", f"2026-12-10 {connect}", "2026-12-10 20:00", "American")], 700,
+                       840 if connect == "17:00" else 900)
+        client.fetch = lambda url: page([via_mia(10, "17:00"), via_mia(20, "18:00")])
+        self.serve(fake.Session(fake.EMPTY))
+        option, = tools.search_flights("EZE", "BOS", "2026-12-10")["flights"]
+        self.assertEqual(option["times"][0].split(" | ")[0],
+                         "2026-12-10 06:00 > 2026-12-10 20:00 AA20 AA21 15.0 h, layovers MIA 240 min")
+
+    def test_limit_cuts_the_lines_and_not_the_options(self):
+        client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED])
+        self.serve(fake.Session(fake.EMPTY))
+        out = tools.search_flights("EZE", "BOS", "2026-12-10", limit=0)
+        self.assertEqual((len(out["flights"]), out["others"], out["others_total"]), (2, [], 1))
+
+    def test_by_airline_leaves_out_the_avoided_airlines(self):
+        client.fetch = lambda url: page([])
+        self.serve(fake.Session(fake.ROUND_TRIP))
+        out = tools.search_flights("EZE", "MAD", "2027-04-14", "2027-04-28", avoid_airlines=["UX"])
+        self.assertEqual([a["airline"] for a in out["by_airline"]], ["Iberia"])
+
+
+class Options(unittest.TestCase):
+    """Up to 3 options, cheapest first, each after the first adding something the ones before lack; the other times at
+    an option's fare travel with it, and every other itinerary goes to the rest."""
+
+    def picked(self, found):
+        options, rest = fares.options(found)
+        return [(o.directions[0].legs[0].flight_number, adds, [t.directions[0].legs[0].flight_number for t in times])
+                for o, adds, times in options], [f.directions[0].legs[0].flight_number for f in rest]
+
+    def test_up_to_3_options_each_adding_something_with_their_times(self):
+        found = [fare([via("JA100", "AEP", "MDZ", "06:00")], 80, self_transfer=True),
+                 fare([via("JA200", "AEP", "MDZ", "07:00")], 85),
+                 fare([direct("JA300", "AEP", "MDZ", "08:00")], 90),
+                 fare([direct("JA400", "AEP", "MDZ", "09:00")], 100, carry_on=1),
+                 fare([via("JA500", "AEP", "MDZ", "10:00")], 80, self_transfer=True)]
+        self.assertEqual(self.picked(found), ([("100", [], ["500"]), ("200", ["single_ticket"], []),
+                                               ("300", ["nonstop"], [])], ["400"]))
+
+    def test_a_dearer_fare_adding_nothing_goes_to_the_rest_even_with_room(self):
+        found = [fare([via("JA100", "AEP", "MDZ", "06:00")], 80), fare([via("JA600", "AEP", "MDZ", "11:00")], 120)]
+        self.assertEqual(self.picked(found), ([("100", [], [])], ["600"]))
+
+    def test_another_airport_counts_only_at_the_ends_of_the_outbound(self):
+        through_mdq = [leg("JA700", "AEP", "MDQ", f"{DAY} 06:00", f"{DAY} 07:00", "JetSMART"),
+                       leg("JA701", "MDQ", "MDZ", f"{DAY} 09:00", f"{DAY} 11:00", "JetSMART")]
+        found = [fare([via("JA100", "AEP", "MDZ", "06:00")], 80), fare([through_mdq], 85),
+                 fare([via("JA800", "EZE", "MDZ", "06:00")], 90)]
+        self.assertEqual(self.picked(found), ([("100", [], []), ("800", ["other_airport"], [])], ["700"]))
+
+    def test_a_time_flies_the_same_airlines_through_the_same_airports(self):
+        through_mdq = [leg("JA700", "AEP", "MDQ", f"{DAY} 06:00", f"{DAY} 07:00", "JetSMART"),
+                       leg("JA701", "MDQ", "MDZ", f"{DAY} 09:00", f"{DAY} 11:00", "JetSMART")]
+        other_airline = [leg("FO900", "AEP", "COR", f"{DAY} 12:00", f"{DAY} 13:30", "Flybondi"),
+                         leg("FO901", "COR", "MDZ", f"{DAY} 15:00", f"{DAY} 16:00", "Flybondi")]
+        found = [fare([via("JA100", "AEP", "MDZ", "06:00")], 80), fare([through_mdq], 80), fare([other_airline], 80),
+                 fare([via("JA200", "AEP", "MDZ", "09:00")], 80)]
+        self.assertEqual(self.picked(found), ([("100", [], ["200"])], ["700", "900"]))
+
+    def test_the_cheapest_nonstop_keeps_a_place_over_cheaper_options_that_add_other_things(self):
+        found = [fare([via("JA100", "AEP", "MDZ", "06:00")], 80, self_transfer=True),
+                 fare([via("JA200", "AEP", "MDZ", "07:00")], 85),
+                 fare([via("JA300", "EZE", "MDZ", "08:00")], 90),
+                 fare([direct("DM400", "AEP", "MDZ", "09:00")], 150)]
+        self.assertEqual(self.picked(found), ([("100", [], []), ("200", ["single_ticket"], []), ("400", ["nonstop"], [])],
+                                              ["300"]))
+
+    def test_a_nonstop_in_one_direction_adds_when_no_option_has_one_there(self):
+        found = [fare([via("JA100", "AEP", "MDZ", "06:00"), via("JA110", "MDZ", "AEP", "06:00")], 150),
+                 fare([direct("JA200", "AEP", "MDZ", "08:00"), via("JA210", "MDZ", "AEP", "07:00")], 160),
+                 fare([direct("JA300", "AEP", "MDZ", "09:00"), via("JA310", "MDZ", "AEP", "08:00")], 165),
+                 fare([via("JA400", "AEP", "MDZ", "10:00"), direct("JA410", "MDZ", "AEP", "09:00")], 170)]
+        self.assertEqual(self.picked(found), ([("100", [], []), ("200", ["nonstop"], []), ("400", ["nonstop"], [])],
+                                              ["300"]))
 
 
 if __name__ == "__main__":

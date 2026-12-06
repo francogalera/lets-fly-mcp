@@ -16,7 +16,12 @@ BLOCKED_PAGES_LIMIT = 5
 NO_PAYLOAD = "the results page had no ds:1 data: Google changed the page, or sent a consent or blocking page"
 CONSENT_HINT = ". From an EU/EEA IP Google may serve its consent page, which has no results"
 # The fields of a Search that filter Google's itineraries, with the tool parameter that sets each
-FILTERS = {"airlines": "airlines", "window": "departure_window", "return_window": "return_window", "stops": "max_stops"}
+FILTERS = {"airlines": "airlines", "window": "departure_window", "return_window": "return_window", "stops": "max_stops",
+           "avoid": "avoid_airlines", "arrive": "arrival_window", "return_arrive": "return_arrival_window",
+           "max_minutes": "max_hours", "max_layover": "max_layover_hours", "single_ticket": "single_ticket"}
+# What a return page is checked against, so what can leave it without rows
+RETURN_FILTERS = ("airlines", "return_window", "stops", "avoid", "return_arrive", "max_minutes", "max_layover",
+                  "single_ticket")
 CABINS = {seat: name for name, seat in params.SEATS.items()}
 
 
@@ -41,7 +46,8 @@ def flights(search):
     first; round trip, (outbound, return) pairs for the 5 cheapest outbounds, the airlines' own first. Without any,
     raises why. The reference comes from an unfiltered first page: airlines change it and a window empties it."""
     unfiltered = replace(search, airlines=set(), window=None, return_window=None)
-    plain = POOL.submit(_page, unfiltered) if unfiltered != search else None
+    # Only these filters change the page Google sends; the rest are read off it
+    plain = POOL.submit(_page, unfiltered) if search.airlines or search.window or search.return_window else None
     try:
         data = _page(search)
     except SearchRejected:
@@ -72,7 +78,7 @@ def flights(search):
         if errors:
             raise errors[0]
         exist = any(exist for _, _, exist in expanded)
-        raise exist and _filtered_out(search, ("airlines", "return_window", "stops")) or _no_return(search)
+        raise exist and _filtered_out(search, RETURN_FILTERS) or _no_return(search)
     return pairs, len(errors), reference
 
 
@@ -83,9 +89,9 @@ def _nothing(search, pages):
         return error
     if len(search.dates) == 1:
         return _no_flights(search)
-    back = replace(search, origins=search.destinations, destinations=search.origins, dates=search.dates[1:],
-                   window=search.return_window, return_window=None)
-    out, back = POOL.map(_page, (replace(search, dates=search.dates[:1], return_window=None), back))
+    back = replace(_return(search), origins=search.destinations, destinations=search.origins, dates=search.dates[1:],
+                   return_window=None, return_arrive=None)
+    out, back = POOL.map(_page, (replace(search, dates=search.dates[:1], return_window=None, return_arrive=None), back))
     if not decode.itineraries_exist(out):
         return _no_flights(search)
     if not decode.itineraries_exist(back):
@@ -139,7 +145,9 @@ def _codes(airports):
 def _completed(rows, plain, search):
     """Google's filter can lose rows or prices the page without it has, as an airline and a cabin together can. That
     page does not look at who sells, so with airlines its price can be another seller's."""
-    kept = [itinerary for itinerary in _decode_all(plain) if _keep(itinerary, search)]
+    found = _decode_all(plain)
+    names = airline_names(found)
+    kept = [itinerary for itinerary in found if _keep(itinerary, search, names)]
     prices = {_flight_numbers(itinerary): itinerary.price for itinerary in kept}
     from_plain = not rows
     rows = rows or kept
@@ -184,7 +192,7 @@ def _returns(search, outbound):
     """(outbound, its returns or the error that kept them, whether Google has returns before its filters)."""
     try:
         data = _page(search, outbound)
-        return outbound, _rows(data, replace(search, window=search.return_window)), decode.itineraries_exist(data)
+        return outbound, _rows(data, _return(search)), decode.itineraries_exist(data)
     except SearchError as e:
         return outbound, e, False
 
@@ -211,18 +219,57 @@ def _rows(data, search):
     if rows and not found:
         raise SearchUnreadable(f"None of the {len(rows)} flight rows could be read, so Google probably changed their "
                               f"layout. For example: {'; '.join(reasons)}")
-    return _cheapest_first(itinerary for itinerary in found if _keep(itinerary, search)) or None
+    names = airline_names(found)
+    return _cheapest_first(itinerary for itinerary in found if _keep(itinerary, search, names)) or None
 
 
-def _keep(itinerary, search):
+def _keep(itinerary, search, names=None):
     """Both filters travel in the tfs. This repeats them because a field Google stopped honoring would otherwise pass
     every row as filtered. An airline counts on a leg it sells, with its own code or as a codeshare."""
     if search.airlines and not any(leg.airline in search.airlines or search.airlines & leg.sold_as.keys()
                                    for leg in itinerary.legs):
         return False
-    if search.window is None:
+    if search.window is not None and not (itinerary.legs and
+                                          search.window[0] <= itinerary.legs[0].departs.hour <= search.window[1]):
+        return False
+    return fits(itinerary, search, names)
+
+
+def fits(itinerary, search, names=None):
+    """Whether one direction meets the constraints no URL carries; search holds this direction's arrival window. An
+    avoided airline counts on a leg it sells, sells as a codeshare or flies, a flying airline named as in names."""
+    if search.single_ticket and itinerary.self_transfer:
+        return False
+    if search.max_minutes is not None and itinerary.minutes > search.max_minutes:
+        return False
+    if search.max_layover is not None and any(x.minutes > search.max_layover for x in itinerary.layovers):
+        return False
+    if search.arrive and not (itinerary.legs and search.arrive[0] <= itinerary.legs[-1].arrives.hour <= search.arrive[1]):
+        return False
+    return not search.avoid or not any(_flown_by(leg, search.avoid, names or {}) for leg in itinerary.legs)
+
+
+def _flown_by(leg, codes, names):
+    if leg.airline in codes or codes & leg.sold_as.keys():
         return True
-    return bool(itinerary.legs) and search.window[0] <= itinerary.legs[0].departs.hour <= search.window[1]
+    operator = (leg.operator or "").lower()
+    return bool(operator) and any(operator == code.lower() or any(operator.startswith(name.lower())
+                                                                  for name in names.get(code, ())) for code in codes)
+
+
+def airline_names(itineraries):
+    """Each airline code to the names its legs carry: an operator comes as a name, and this is how it maps to a code."""
+    names = {}
+    for itinerary in itineraries:
+        for leg in itinerary.legs:
+            if leg.airline_name != leg.airline:  # a leg without a name carries its code, which is no name to match
+                names.setdefault(leg.airline, set()).add(leg.airline_name)
+    return names
+
+
+def _return(search):
+    """The search as the return direction checks it: its own windows."""
+    return replace(search, window=search.return_window, arrive=search.return_arrive)
 
 
 @dataclass

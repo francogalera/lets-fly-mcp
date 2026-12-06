@@ -3,7 +3,7 @@ per itinerary, and the dates of a range confirmed live. tools.py shapes what com
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from letsfly import airports, errors, metasearch, search
 
@@ -82,8 +82,9 @@ def varied(trips):
     return first + rest
 
 
-def keeps(offer, max_stops, codes, hours, back_hours):
-    """Whether a metasearch offer meets the filters Google got in its URL."""
+def keeps(offer, max_stops, codes, hours, back_hours, limits=None, names=None):
+    """Whether a metasearch offer meets the filters Google got in its URL, and the constraints in limits (a Search)
+    that Google's rows meet through the same rule; arrival windows hold for the first two directions."""
     most = {"ANY": None, "NON_STOP": 0, "ONE_STOP": 1, "TWO_PLUS_STOPS": 2}[max_stops]
     directions = offer.directions
     if most is not None and any(len(d.layovers) > most for d in directions):
@@ -92,7 +93,13 @@ def keeps(offer, max_stops, codes, hours, back_hours):
         return False
     if hours and not hours[0] <= directions[0].legs[0].departs.hour <= hours[1]:
         return False
-    return not back_hours or back_hours[0] <= directions[1].legs[0].departs.hour <= back_hours[1]
+    if back_hours and not back_hours[0] <= directions[1].legs[0].departs.hour <= back_hours[1]:
+        return False
+    if limits is None:
+        return True
+    arrivals = [limits.arrive, limits.return_arrive]
+    return all(search.fits(d, replace(limits, arrive=arrivals[i] if i < 2 else None), names)
+               for i, d in enumerate(directions))
 
 
 def chosen(fares, limit):
@@ -109,6 +116,59 @@ def chosen(fares, limit):
     return picked, summary
 
 
+# What an option after the first can add, besides a nonstop direction: each that no option before it has
+ADDS = {"single_ticket": HIGHLIGHTS["cheapest_single_ticket"], "carry_on": HIGHLIGHTS["cheapest_with_carry_on"],
+        "checked_bag": HIGHLIGHTS["cheapest_with_checked_bag"]}
+OPTIONS = 3
+
+
+def options(fares, most=OPTIONS):
+    """Up to most options as (fare, what it adds, its other times), cheapest first, each after the first adding a
+    nonstop direction, a single ticket, a bag or another outbound airport the ones before lack; and every other fare,
+    by price. Fares that differ only in their times travel with the first of them. The cheapest fare with a nonstop
+    direction always gets a place: travellers weigh a nonstop above the other things an option can add."""
+    groups = {}
+    for fare in sorted(fares, key=lambda f: (f.price is None, f.price or 0)):
+        groups.setdefault(_variant(fare), []).append(fare)
+    picked, rest = [], []
+    nonstop_ahead = any(_nonstop(first) for first, *_ in groups.values())
+    for first, *times in groups.values():
+        adds = _adds(first, [option for option, _, _ in picked])
+        room = most - len(picked) - (nonstop_ahead and not _nonstop(first))
+        if room > 0 and (not picked or adds):
+            picked.append((first, adds if picked else [], times))
+            nonstop_ahead = nonstop_ahead and not _nonstop(first)
+        else:
+            rest += [first, *times]
+    return picked, sorted(rest, key=lambda f: (f.price is None, f.price or 0))
+
+
+def _nonstop(fare):
+    return any(not d.layovers for d in fare.directions)
+
+
+def _ends(fare):
+    return tuple((d.legs[0].origin, d.legs[-1].destination) for d in fare.directions)
+
+
+def _variant(fare):
+    """All a fare is but its flights and times: fares alike in this are the same option at other times."""
+    offer = fare.offer
+    seller = (offer.sellers[0][0], offer.bag_fee, offer.changes, offer.refunds) if offer else None
+    other = bool(fare.trip is not None and priced(fare.trip).price_other_seller)
+    return (fare.price, fare.estimated, fare.carry_on, fare.checked, seller, other,
+            any(d.self_transfer for d in fare.directions), _ends(fare),
+            tuple(tuple(x.airport for x in d.layovers) for d in fare.directions),
+            tuple(tuple(leg.airline for leg in d.legs) for d in fare.directions))
+
+
+def _adds(fare, shown):
+    nonstop = any(not d.layovers and not any(i < len(s.directions) and not s.directions[i].layovers for s in shown)
+                  for i, d in enumerate(fare.directions))
+    adds = ["nonstop"] * nonstop + [name for name, has in ADDS.items() if has(fare) and not any(has(s) for s in shown)]
+    return adds + ["other_airport"] * all(_ends(fare)[0] != _ends(s)[0] for s in shown)
+
+
 def _google(trips):
     for trip in trips:
         outbound, back = trip if isinstance(trip, tuple) else (trip, None)
@@ -117,9 +177,13 @@ def _google(trips):
                    bool(back and back.price is None and outbound.price is not None), trip=trip)
 
 
-def _offers(offers, max_stops, codes, hours, back_hours):
+def _offers(offers, max_stops, codes, hours, back_hours, limits=None, dictionary=None):
+    names = search.airline_names(d for o in offers for d in o.directions)
+    # An airline that only flies a leg reaches the offer as its name: the result's own dictionary maps it to its code
+    for code, name in (dictionary if isinstance(dictionary, dict) else {}).items():
+        names.setdefault(code, set()).add(metasearch.text(name))
     return [Fare(o.directions, o.price, o.carry_on, o.checked, offer=o) for o in offers
-            if keeps(o, max_stops, codes, hours, back_hours)]
+            if keeps(o, max_stops, codes, hours, back_hours, limits, names)]
 
 
 def _itinerary(fare):
@@ -209,7 +273,8 @@ def flights(query, max_stops, cabin, live):
     asked, shared = search.split(trips, query.airlines)
     fares = list(_google(asked))
     if result:
-        fares += _offers(result["offers"], max_stops, query.airlines, query.window, query.return_window)
+        fares += _offers(result["offers"], max_stops, query.airlines, query.window, query.return_window, query,
+                         result.get("names"))
     google_failed = google_error is not None and not isinstance(google_error, NONE_FOUND)
     for failed in (google_error if google_failed and fares else None, meta_error):
         if failed is not None:
@@ -228,15 +293,16 @@ def flights(query, max_stops, cabin, live):
                  google_error if not fares else None)
 
 
-def multi_city(legs, adults, cabin, max_stops, codes, hours):
+def multi_city(legs, adults, cabin, max_stops, codes, hours, limits=None):
     """A multi-city trip, which only the metasearch prices as one. Its error comes back in error."""
     result, cost, error, pause = LIVE.submit(_live, legs, adults, cabin, False).result()
     if error:
         return Found(cost=cost, error=error)
-    fares = _offers((result or {"offers": []})["offers"], max_stops, codes, hours, None)
+    fares = _offers((result or {"offers": []})["offers"], max_stops, codes, hours, None, limits,
+                    (result or {}).get("names"))
     if result is not None and not fares:
         empty = search.NoFlights(f"No seller has this multi-city trip ({cost} search spent)", "date") \
-            if not result["offers"] else search.FilteredOut("max_stops, airlines or departure_window leave no itinerary")
+            if not result["offers"] else _filtered_out(max_stops, codes, hours, limits)
         return Found(cost=cost, error=empty)
     notes = []
     if result and not result["complete"]:
@@ -246,6 +312,15 @@ def multi_city(legs, adults, cabin, max_stops, codes, hours):
                      "or each leg on its own, on separate tickets")
     return Found(fares, matrix=result["matrix"] if result else [], cost=cost, every=result is not None, pause=pause,
                  notes=notes)
+
+
+def _filtered_out(max_stops, codes, hours, limits):
+    """FilteredOut for a multi-city trip, naming the filters set."""
+    names = [name for name, on in (("max_stops", max_stops != "ANY"), ("airlines", codes), ("departure_window", hours))
+             if on] + [search.FILTERS[f] for f in search.FILTERS if limits is not None and getattr(limits, f, None)]
+    said = ", ".join(names) or "the filters"
+    return search.FilteredOut(f"{said} {'leaves' if len(names) == 1 else 'leave'} no itinerary",
+                              names[0] if len(names) == 1 else None)
 
 
 def dates(query, days, trip_days, adults, max_stops, live):

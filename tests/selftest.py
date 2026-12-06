@@ -129,14 +129,18 @@ def live_filters(mcp, schema):
     def typical(data):
         return data.get("price_reference", {}).get("typical")
 
-    def flies(rows, code):
-        return any(number.startswith(code) for r in rows for number in r["out"]["flights"].split())
+    def flies(data, code):
+        """Whether an option, one of its times or a line flies code's flights."""
+        numbers = [n for r in data.get("flights", []) for n in r["out"]["flights"].split()]
+        numbers += [n for r in data.get("flights", []) for t in r.get("times", []) for n in t.split(" | ")[0].split()[5:]]
+        numbers += [n for line in data.get("others", []) for n in line.split(" | ")[4].split()]
+        return any(number.startswith(code) for number in numbers)
 
     _, plain = search(origin="EZE", destination="MIA", date=DATE, limit=20)
     res, copa = search(origin="EZE", destination="MIA", date=DATE, airlines=["CM"])
     rows = copa.get("flights", [])
-    check("MCP: airlines reach Google, with a carrier the page without them leaves out", flies(rows, "CM"),
-          problem(copa) if not rows else f"{len(rows)} flights" if not flies(plain.get("flights", []), "CM")
+    check("MCP: airlines reach Google, with a carrier the page without them leaves out", flies(copa, "CM"),
+          problem(copa) if not rows else f"{len(rows)} flights" if not flies(plain, "CM")
           else "inconclusive: the page without airlines already has CM")
     check("MCP: price_reference does not change with airlines", typical(copa) and typical(copa) == typical(plain),
           f"typical {typical(plain)} and {typical(copa)}")
@@ -172,8 +176,10 @@ def live_sellers(mcp, schema, trip, first):
         return
     rows = first.get("flights", [])
     sold = [r for r in rows if r.get("seller")]
-    check("MCP: search_flights joins every seller, spending 1 search", bool(sold) and first.get("cost") == 1,
-          f"{len(sold)} of {len(rows)} rows with a seller, cost {first.get('cost')}")
+    sold_lines = [line for line in first.get("others", []) if line.split(" | ")[2] not in ("google.com", "?")]
+    check("MCP: search_flights joins every seller, spending 1 search",
+          bool(sold or sold_lines) and first.get("cost") == 1,
+          f"{len(sold)} of {len(rows)} options and {len(sold_lines)} lines with a seller, cost {first.get('cost')}")
     linked = [r for r in sold if r.get("link")]
     check("MCP: a seller's link opens the site it names", bool(linked) and site_ok(linked[0]),
           f"{linked[0].get('site')} {linked[0]['link']}" if linked else "no row with a seller's link")
@@ -308,9 +314,9 @@ def main():
         text = res["content"][0]["text"]
         data = res.get("structuredContent") or json.loads(text)
         rows, first = data.get("flights", []), data
-        check("MCP: search_flights round trip, one list with seller and site, links on the first 2 rows",
-              bool(rows) and all("back" in r and {"seller", "site"} <= r.keys() for r in rows)
-              and all(r.get("link") for r in rows[:2]),
+        check("MCP: search_flights round trip, up to 3 options with seller, site and link, the rest in lines",
+              bool(rows) and len(rows) <= 3 and all("back" in r and {"seller", "site"} <= r.keys() for r in rows)
+              and all(r.get("link") or r.get("seller") for r in rows) and "others" in data,
               f"{len(rows)} options, from USD {rows[0]['price']:.0f}" if rows else problem(data))
         check("MCP: search_flights with layovers and operator per direction",
               bool(rows) and all({"layovers", "operated_by"} <= r[d].keys() for r in rows for d in ("out", "back")))

@@ -173,7 +173,8 @@ def search(legs, adults, cabin, round_trip=False, until_paused=False):
         finally:
             note.join()
             _local.spend = (noted[0] if noted else None, at)
-        result = {"offers": offers(body), "matrix": body.get("matrix") or [], "complete": final, "history": history}
+        result = {"offers": offers(body), "matrix": body.get("matrix") or [], "complete": final, "history": history,
+                  "names": (body.get("dictionary") or {}).get("airline") or {}}
         if result["offers"]:
             _cache[k] = (models.now(), result)
         return result, 1

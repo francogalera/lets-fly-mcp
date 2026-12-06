@@ -11,7 +11,7 @@ def main():
     f = sub.add_parser("search", help="flights on one date, with an optional return")
     f.add_argument("origin"), f.add_argument("destination"), f.add_argument("date")
     f.add_argument("return_date", nargs="?")
-    f.add_argument("--limit", type=int, default=5)
+    f.add_argument("--limit", type=int, default=3)
     d = sub.add_parser("dates", help="lowest price per departure date in a range")
     d.add_argument("origin"), d.add_argument("destination"), d.add_argument("start_date"), d.add_argument("end_date")
     d.add_argument("trip_days", nargs="?", type=int)
@@ -58,13 +58,20 @@ def _flights(out):
     for row in out["flights"]:
         price = f"{out['currency']} {row['price']:.0f}" if row["price"] is not None else "price unknown"
         seller = f"  from {row['seller']}" if row.get("seller") else ""
-        yield f"{price}  {row['airlines']}{seller}" + ("  (separate tickets)" if row.get("self_transfer") else "")
+        adds = f"  adds: {', '.join(row['adds'])}" if row.get("adds") else ""
+        yield f"{price}  {row['airlines']}{seller}" + ("  (separate tickets)" if row.get("self_transfer") else "") + adds
         for leg in (row["out"], row.get("back")):
             if leg:
                 stops = ", ".join(f"{x['airport']} {x['minutes'] // 60}h{x['minutes'] % 60:02d}" for x in leg["layovers"])
                 yield f"  {leg['route']}  {leg['depart']} > {leg['arrive']}  {leg['hours']} h  {leg['flights']}" + (f"  layovers: {stops}" if stops else "")
         if row.get("link"):
             yield f"  {row['site']}  {row['link']}" if row.get("site") else f"  {row['link']}"
+        yield from (f"  also at this fare: {time}" for time in row.get("times", []))
+        if row.get("times_total", 0) > len(row.get("times", [])):
+            yield f"  and {row['times_total'] - len(row['times'])} more times at this fare"
+    if out.get("others"):
+        yield f"Other itineraries ({out['others_total']}):"
+        yield from (f"  {line}" for line in out["others"])
 
 
 def _dates(out):
