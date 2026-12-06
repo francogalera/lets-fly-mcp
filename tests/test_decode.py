@@ -34,7 +34,7 @@ class Decode(unittest.TestCase):
 
     def test_each_row_keeps_its_price_operator_bags_and_layovers(self):
         client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED])
-        glued, night, regional = tools.search_flights("EZE", "BOS", "2026-12-10")["flights"]
+        glued, night, regional = tools.google_flights("EZE", "BOS", "2026-12-10")["flights"]
         self.assertEqual([glued["price"], night["price"], regional["price"]], [720.0, 845.0, 980.0])
 
         self.assertEqual(regional["out"]["operated_by"], {"AA4357": "Republic Airways as American Eagle"})
@@ -57,7 +57,7 @@ class Decode(unittest.TestCase):
     def test_a_round_trip_carries_the_price_of_the_pair(self):
         outbounds = iter([[REGIONAL, NIGHT, GLUED]])
         client.fetch = lambda url: page(next(outbounds, [BACK]))
-        rows = tools.search_flights("EZE", "BOS", "2026-12-10", "2026-12-20")["flights"]
+        rows = tools.google_flights("EZE", "BOS", "2026-12-10", "2026-12-20")["flights"]
         self.assertEqual([(r["out"]["flights"], r["price"]) for r in rows],
                          [("JA709 LA2502", 1530.0), ("AR1300 DL2100", 1530.0), ("AA900 AA4357", 1530.0)])
         self.assertEqual(rows[0]["back"]["route"], "BOS-EZE")

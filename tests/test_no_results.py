@@ -124,7 +124,7 @@ class UnreadableRow(Pages):
     def test_a_row_too_short_to_read_is_skipped_and_the_others_stay(self):
         short = [[None, "a detail with two fields"], [[1]], None, None, None]
         client.fetch = lambda url: page([NIGHT, short, REGIONAL])
-        rows = tools.search_flights("EZE", "JFK", OUT)["flights"]
+        rows = tools.google_flights("EZE", "JFK", OUT)["flights"]
         self.assertEqual(sorted(r["out"]["flights"] for r in rows), ["AA900 AA4357", "AR1300 DL2100"])
 
 
@@ -210,6 +210,21 @@ def failing_first_return(then):
     return fetch
 
 
+class ConstraintsLeaveNothing(Pages):
+    def test_a_constraint_that_leaves_nothing_is_named(self):
+        client.fetch = lambda url: page([GLUED])
+        self.assertEqual(error_of(tools.search_flights("EZE", "BOS", OUT, single_ticket=True)),
+                         ("filtered_out", "single_ticket"))
+        client.fetch = lambda url: page([NIGHT])
+        self.assertEqual(error_of(tools.search_flights("EZE", "BOS", OUT, max_hours=1)), ("filtered_out", "max_hours"))
+        client.fetch = round_trip([REGIONAL], [BACK])
+        self.assertEqual(error_of(tools.search_flights("EZE", "BOS", OUT, RETURN, return_arrival_window="1-2")),
+                         ("filtered_out", "return_arrival_window"))
+        client.fetch = round_trip([REGIONAL], [BACK])
+        self.assertEqual(error_of(tools.search_flights("EZE", "BOS", OUT, RETURN, avoid_airlines=["AA"])),
+                         ("filtered_out", "avoid_airlines"))
+
+
 class Returns(Pages):
     def test_no_return_on_any_page_is_no_return_flights(self):
         client.fetch = round_trip([NIGHT, REGIONAL], [])
@@ -223,6 +238,13 @@ class Returns(Pages):
     def test_a_failed_return_page_with_the_rest_empty_fails_the_search(self):
         client.fetch = failing_first_return(page([]))
         self.assertEqual(error_of(tools.search_flights("EZE", "JFK", OUT, RETURN))[0], "google_timeout")
+
+    def test_google_flights_lists_every_row_up_to_limit_for_the_audit(self):
+        client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED])
+        out = tools.google_flights("EZE", "BOS", OUT, limit=20)
+        self.assertEqual(sorted(r["out"]["flights"] for r in out["flights"]),
+                         ["AA900 AA4357", "AR1300 DL2100", "JA709 LA2502"])
+        self.assertEqual([r["price"] for r in tools.google_flights("EZE", "BOS", OUT, limit=2)["flights"]], [720, 845])
 
     def test_the_lost_return_note_stays_when_other_returns_came(self):
         client.fetch = failing_first_return(page([BACK]))

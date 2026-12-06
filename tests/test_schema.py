@@ -11,6 +11,10 @@ from letsfly import client, errors, mcp, metasearch, models, tools
 from test_decode import BACK, GLUED, NIGHT, NOW, REGIONAL
 from test_mcp import converse
 
+GLUED_LATER = row([leg("JA711", "EZE", "SCL", "2026-12-10 09:50", "2026-12-10 11:05", "JetSMART"),
+                   leg("LA2504", "SCL", "BOS", "2026-12-10 14:00", "2026-12-11 00:30", "LATAM")],
+                  720, 1000, carry_on=0, self_transfer=True)
+
 TOOLS = ("search_flights", "cheapest_dates", "find_airports")
 
 
@@ -36,6 +40,7 @@ class OutputSchema(unittest.TestCase):
     def setUpClass(cls):
         listed = converse({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]["result"]["tools"]
         cls.schemas = {t["name"]: t["outputSchema"] for t in listed if t["name"] in TOOLS}
+        cls.inputs = {t["name"]: t["inputSchema"]["properties"].keys() for t in listed if t["name"] in TOOLS}
 
     def setUp(self):
         self.real = client.fetch, client.sleep, models.now
@@ -57,20 +62,24 @@ class OutputSchema(unittest.TestCase):
         self.assertIn("flights[].out.layovers[].overnight", paths["search_flights"])
         self.assertIn("price_reference.history.weekly", paths["search_flights"])
         self.assertIn("error.hint", paths["find_airports"])
-        self.assertEqual({"sellers", "all_sellers_in", "cost", "flights[].seller", "flights[].site", "summary.fastest"}
+        self.assertEqual({"sellers", "all_sellers_in", "cost", "flights[].seller", "flights[].site", "flights[].adds",
+                          "flights[].times", "flights[].times_total", "others", "others_total", "by_airline[].airline"}
                          - paths["search_flights"].keys(), set())
+        self.assertFalse({"summary", "all_links"} & (paths["search_flights"].keys() | self.inputs["search_flights"]))
         for name, found in paths.items():
             for path, schema in found.items():
                 with self.subTest(f"{name} {path}"):
                     self.assertTrue(schema.get("description"))
 
     def test_flights_fit(self):
-        client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED])
-        self.fits("search_flights", tools.search_flights("EZE", "BOS", "2026-12-10", all_links=True))
+        client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED, GLUED_LATER])
+        out = tools.search_flights("EZE", "BOS", "2026-12-10")
+        self.assertEqual(([len(r.get("times", [])) for r in out["flights"]], len(out["others"])), ([1, 0], 1))
+        self.fits("search_flights", out)
         outbounds = iter([[REGIONAL, NIGHT, GLUED]])
         client.fetch = lambda url: page(next(outbounds, [BACK]))
         out = tools.search_flights("EZE", "BOS", "2026-12-10", "2026-12-20")
-        self.assertEqual(len(out["flights"]), 3)
+        self.assertEqual(sum(1 + len(r.get("times", [])) for r in out["flights"]) + out["others_total"], 3)
         self.fits("search_flights", out)
 
     def test_reference_fits(self):
@@ -103,7 +112,7 @@ class OutputSchema(unittest.TestCase):
         with mock.patch.object(metasearch, "_session", lambda: session), mock.patch.object(metasearch, "sleep", lambda s: None), \
                 mock.patch.object(metasearch, "_proxy", lambda method, path: next(replies, None)):
             metasearch._cache.clear()
-            out = tools.search_flights("EZE", "BOS", "2026-12-10", all_links=True)
+            out = tools.search_flights("EZE", "BOS", "2026-12-10")
             self.assertEqual((out["sellers"], [r["seller"] for r in out["flights"]]), ("all", ["JetSMART", None]))
             self.fits("search_flights", out)
             paused = tools.search_flights("EZE", "BOS", "2026-12-11")
@@ -134,7 +143,7 @@ class OutputSchema(unittest.TestCase):
 
     def test_seller_names_publish_their_max_length_and_a_longer_one_is_caught(self):
         paths = dict(fields(self.schemas["search_flights"]))
-        self.assertEqual((paths["flights[].seller"]["anyOf"][0]["maxLength"], paths["summary.by_airline[].airline"]["maxLength"]),
+        self.assertEqual((paths["flights[].seller"]["anyOf"][0]["maxLength"], paths["by_airline[].airline"]["maxLength"]),
                          (60, 60))
         out = {"flights": [{"seller": "S" * 61}]}
         self.assertIn(("flights[0].seller", "flights[0].seller: longer than 60 characters"),

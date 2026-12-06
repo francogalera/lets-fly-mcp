@@ -11,7 +11,8 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import fake_metasearch as fake
-from letsfly import __main__, metasearch, models, tools
+from fake_pages import page
+from letsfly import __main__, client, metasearch, models, tools
 
 NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
 TRIP = [("EZE", "MAD", "2027-04-14"), ("MAD", "EZE", "2027-04-28")]
@@ -762,6 +763,23 @@ class Terminal(Base):
         self.assertEqual(printed[2], "  xn--pple-43d.com  https://\u0430pple.com/pay")
         self.assertFalse([c for c in "".join(printed) if unicodedata.category(c) in ("Cc", "Cf")])
 
+    def test_the_cli_prints_times_and_lines(self):
+        from test_decode import GLUED, NIGHT, REGIONAL
+        from test_schema import GLUED_LATER
+        real = client.fetch
+        client.fetch = lambda url: page([GLUED, GLUED_LATER, NIGHT, REGIONAL])
+        self.serve(fake.Session(fake.EMPTY))
+        try:
+            printed = self.terminal("search", "EZE", "BOS", "2026-12-10").splitlines()
+        finally:
+            client.fetch = real
+        self.assertEqual(printed[0], "USD 720  JetSMART, LATAM  (separate tickets)")
+        self.assertTrue(any(line.startswith("  also at this fare: 2026-12-10 09:50 > 2026-12-11 00:30 JA711 LA2504 16.7 h, "
+                                            "layovers SCL 175 min | http") for line in printed))
+        self.assertIn("USD 845  Aerolíneas Argentinas, Delta  adds: single_ticket, carry_on", printed)
+        at = printed.index("Other itineraries (1):")
+        self.assertTrue(printed[at + 1].startswith("  980.00 | American | google.com | bags 1/0 | EZE-JFK-BOS AA900 AA4357"))
+
     def test_the_terminal_says_when_the_count_is_this_sessions_only_and_prints_the_warning(self):
         self.serve(fake.Session())
         metasearch._spent.append(NOW - timedelta(seconds=250))
@@ -769,6 +787,67 @@ class Terminal(Base):
         self.assertEqual(printed[-2], "Cost: 1 search; streak of 250 s, of a safe 240 s (this session only: the proxy "
                                       "could not count the others)")
         self.assertTrue(printed[-1].startswith("Warning: This session has searched the metasearch for 250 s in a row"))
+
+
+FLOWN_4C = fake.itinerary([fake.segment([fake.flight("IB6800", "EZE", "MAD", "2027-04-14 10:00", "2027-04-15 02:00",
+                                                    operator="4C")], 600),
+                           fake.segment([fake.flight("IB6801", "MAD", "EZE", "2027-04-28 10:00", "2027-04-28 20:00")], 600)],
+                          [("Iberia", 1500.0)])
+
+
+def every_flight(out):
+    """The first flight of every itinerary a reply has: its options, their other times and the lines in others."""
+    rows = out.get("flights", [])
+    return sorted([r["out"]["flights"].split()[0] for r in rows] + [t.split()[5] for r in rows for t in r.get("times", [])]
+                  + [line.split(" | ")[4].split()[1] for line in out.get("others", [])])
+
+
+class MetaConstraints(Base):
+    """The constraints reach the metasearch's offers through the same rule as Google's rows."""
+
+    def setUp(self):
+        super().setUp()
+        self.real_fetch = client.fetch
+        client.fetch = lambda url: page([])
+        self.serve(fake.Session(fake.body([fake.NONSTOP, fake.GLUED, fake.OPERATED, FLOWN_4C])))
+
+    def tearDown(self):
+        client.fetch = self.real_fetch
+        super().tearDown()
+
+    def kept(self, **arguments):
+        metasearch._cache.clear()
+        return every_flight(tools.search_flights("EZE", "MAD", "2027-04-14", "2027-04-28", **arguments))
+
+    def test_meta_offers_meet_the_constraints(self):
+        cases = (({"avoid_airlines": ["UX"]}, ["IB6800", "IB6844", "LA8023"]),
+                 ({"avoid_airlines": ["4C"]}, ["IB6844", "JA3070", "LA8023"]),
+                 ({"single_ticket": True}, ["IB6800", "IB6844", "LA8023"]),
+                 ({"max_hours": 13}, ["IB6800", "IB6844"]),
+                 ({"max_layover_hours": 3}, ["IB6800", "IB6844", "LA8023"]),
+                 ({"arrival_window": "10-17"}, ["IB6844", "JA3070"]),
+                 ({"return_arrival_window": "0-2"}, ["JA3070", "LA8023"]))
+        for arguments, flights in cases:
+            with self.subTest(arguments):
+                self.assertEqual(self.kept(**arguments), flights)
+
+    def test_an_airline_that_only_flies_a_leg_is_named_by_the_result(self):
+        flown_ar = fake.itinerary([fake.segment([fake.flight("UX100", "EZE", "MAD", "2027-04-14 10:00", "2027-04-15 02:00",
+                                                             operator="AR")], 600),
+                                   fake.segment([fake.flight("UX101", "MAD", "EZE", "2027-04-28 10:00", "2027-04-28 20:00")],
+                                                600)], [("Air Europa", 900.0)])
+        self.serve(fake.Session(fake.body([fake.NONSTOP, flown_ar],
+                                          names={"IB": "Iberia", "UX": "Air Europa", "AR": "Aerolíneas Argentinas"})))
+        self.assertEqual(self.kept(avoid_airlines=["AR"]), ["IB6844"])
+
+    def test_a_multi_city_trip_meets_them_on_every_leg_and_has_no_return_arrival(self):
+        later = [{"origin": "MAD", "destination": "EZE", "date": "2027-04-28"}]
+        out = tools.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, avoid_airlines=["UX"], max_hours=13)
+        self.assertEqual(every_flight(out), ["IB6800", "IB6844"])
+        error = tools.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, return_arrival_window="0-2")["error"]
+        self.assertEqual((error["type"], error["param"]), ("invalid_request", "return_arrival_window"))
+        error = tools.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, max_hours=1)["error"]
+        self.assertEqual((error["type"], error["message"]), ("filtered_out", "max_hours leaves no itinerary"))
 
 
 if __name__ == "__main__":

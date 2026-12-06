@@ -74,3 +74,9 @@ class Search:
     window: tuple[int, int] | None = None
     currency: str | None = None
     return_window: tuple[int, int] | None = None
+    avoid: set[str] = field(default_factory=set)
+    arrive: tuple[int, int] | None = None
+    return_arrive: tuple[int, int] | None = None
+    max_minutes: int | None = None
+    max_layover: int | None = None
+    single_ticket: bool = False
