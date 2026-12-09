@@ -11,6 +11,8 @@ SEATS = {"ECONOMY": 1, "PREMIUM_ECONOMY": 2, "BUSINESS": 3, "FIRST": 4}
 MAX_PAST_FROM_DAYS = 6
 # Google refuses a date further ahead than this, counted from today in UTC
 MAX_AHEAD_DAYS = 329
+# Each stay costs a Google page per date: a month at 8 stays is 240 pages
+MAX_STAYS = 8
 # The ISO 4217 codes Google Flights prices in, checked live one by one. It answers any other code in US dollars, and
 # ERN, FKP, KPW, SSP, SYP and ZWG with no flights at all
 CURRENCIES = frozenset((
@@ -52,8 +54,10 @@ def constraints(avoid, arrive, return_arrive, max_hours, max_layover_hours, sing
             "single_ticket": bool(single_ticket)}
 
 
-def date_search(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency):
-    """The Search and the days to sweep for cheapest_dates: a reversed range is swapped, an old start moves to today."""
+def date_search(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, max_trip_days=None):
+    """The Search, the days and the stays to sweep for cheapest_dates (stays [None]: one way): a reversed range is
+    swapped, an old start moves to today."""
+    stays = _stays(trip_days, max_trip_days)
     origins, destinations = airports.resolve(origin, "origin"), airports.resolve(destination, "destination")
     first = _segment_date(start_date, origins, destinations, "start_date")
     start, end = _day(start_date), _day(end_date, "to_date", "end_date")
@@ -63,17 +67,34 @@ def date_search(origin, destination, start_date, end_date, trip_days, adults, ma
         raise ValidationError("The whole range is in the past", "end_date")
     if (models.today() - start).days > MAX_PAST_FROM_DAYS:
         start = min(models.today(), end)
-    stay, last = timedelta(days=trip_days or 0), _last_day()
+    longest, field = (max_trip_days, "max_trip_days") if max_trip_days else (trip_days, "trip_days")
+    stay, last = timedelta(days=longest or 0), _last_day()
     if end + stay > last:
         latest = last - stay
         message = f"The range ends past Google's horizon: it searches up to {last}" + (
-            f", so a {trip_days}-day stay starts by {latest}" if trip_days else "")
+            f", so a {longest}-day stay starts by {latest}" if longest else "")
         if start > latest:
-            raise ValidationError(message, "trip_days", f"Start the range by {latest}, or shorten trip_days")
+            raise ValidationError(message, field, f"Start the range by {latest}, or shorten {field}")
         raise ValidationError(message, "end_date", f"End the range on {latest} or earlier")
     dates = [first] + ([_segment_date(_shift(first, trip_days), destinations, origins, "trip_days")] if trip_days else [])
     search = Search(origins, destinations, dates, STOPS[max_stops], 1, adults, currency=parse_currency(currency))
-    return search, [start + timedelta(days=n) for n in range((end - start).days + 1)]
+    return search, [start + timedelta(days=n) for n in range((end - start).days + 1)], stays
+
+
+def _stays(trip_days, max_trip_days):
+    if max_trip_days is None:
+        return [trip_days]
+    if not trip_days:
+        raise ValidationError("max_trip_days needs trip_days, the shortest stay", "max_trip_days",
+                              "Set trip_days to the shortest stay")
+    if max_trip_days < trip_days:
+        raise ValidationError(f"max_trip_days {max_trip_days} is shorter than trip_days {trip_days}", "max_trip_days",
+                              f"Set max_trip_days to {trip_days} or more")
+    if max_trip_days - trip_days >= MAX_STAYS:
+        raise ValidationError(f"The stays from {trip_days} to {max_trip_days} days are {max_trip_days - trip_days + 1}"
+                              f" and the limit is {MAX_STAYS}: each stay costs a page per date", "max_trip_days",
+                              f"Set max_trip_days to {trip_days + MAX_STAYS - 1} or less")
+    return list(range(trip_days, max_trip_days + 1))
 
 
 def airline_codes(codes, param="airlines"):

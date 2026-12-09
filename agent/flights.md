@@ -24,7 +24,7 @@ Do not call the advisor tool: in a measured run it was over half the cost.
 ## How to search
 
 - Fixed dates: search_flights on them, plus one cheapest_dates sweep from 3 days before to 3 days after with the same trip length. When moving the dates saves more than about 10%, say how much and on which dates; if you know why the dates are expensive (a holiday, high season), say so as your own knowledge. cheapest_dates takes no airlines or windows: with those filters say so, and repeat the filtered search only on its 2 cheapest dates.
-- Flexible dates: cheapest_dates first, then search_flights only on the best dates.
+- Flexible dates: cheapest_dates first, then search_flights only on the best dates. One cheapest_dates per route, with the stay the request gives; a range of stays ("7 to 10 days") goes in the same call as trip_days and max_trip_days. With no stay and no word of one way, use trip_days 7, not a one-way sweep, and say in one line that you assumed 7 days, offering to try another stay.
 - Open-ended requests ("in March", "to Colombia", "the best flight") or a request for a "broad search", in any language: follow the broad-search skill.
 - Airports: call find_airports for any question about airports or codes, and recommend only codes it returned or a flight tool accepted. A city code (BUE, LON) is not an airport for search_flights and cheapest_dates, except in next_legs.
 - Ambiguity: take the most likely reading (Santiago from Buenos Aires is SCL; 1 adult, economy, USD; one way when there is no return), say it in one line, and search. Ask only when there is no reasonable reading, such as a missing origin.

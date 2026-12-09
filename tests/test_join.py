@@ -8,7 +8,7 @@ import unittest
 import fake_metasearch as fake
 from fake_pages import days, leg, page, row
 from test_decode import GLUED, NIGHT, REGIONAL
-from letsfly import client, decode, fares, links, tools
+from letsfly import client, decode, fares, links, params, search, tools
 from test_metasearch import Base
 
 DAY = "2027-03-05"
@@ -175,6 +175,88 @@ class Joined(Base):
         self.serve(ByDay({"AEP-MDZ.4-3-2027.MDZ-AEP.18-3-2027": meta_one_way(price=90)}, graph={"cheapflights": stored}))
         out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=14)
         self.assertEqual([(r["date"], r["return"], r["price"]) for r in out["dates"]][0], ("2027-03-04", "2027-03-18", 90))
+
+    def sweep_by_trip(self, prices):
+        def fetch(url):
+            out, back = sorted(days(url))
+            return page([row([leg("AR1400", "AEP", "MDZ", f"{out} 08:00", f"{out} 09:50", "Aerolíneas")],
+                             prices.get((out, back), 500), 110)])
+        client.fetch = fetch
+
+    def trips_searched(self):
+        return sorted(params["s"] for path, params in self.session.calls if path == "/flights/search")
+
+    def test_dates_confirmed_on_a_stored_stay_in_the_range(self):
+        self.sweep_by_trip({("2027-03-01", "2027-03-08"): 100, ("2027-03-02", "2027-03-09"): 101,
+                            ("2027-03-03", "2027-03-10"): 102, ("2027-03-04", "2027-03-11"): 140})
+        stored = [{"outbound": "2027-03-04", "inbound": "2027-03-24", "price": 40},
+                  {"outbound": "2027-03-01", "inbound": "2027-03-10", "price": 50},
+                  {"outbound": "2027-03-02", "inbound": "2027-03-09", "price": 60}]
+        self.serve(ByDay({"AEP-MDZ.1-3-2027.MDZ-AEP.10-3-2027": meta_one_way(price=80)}, graph={"cheapflights": stored}))
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=7, max_trip_days=9)
+        self.assertEqual(self.trips_searched(), ["AEP-MDZ.1-3-2027.MDZ-AEP.10-3-2027", "AEP-MDZ.1-3-2027.MDZ-AEP.8-3-2027",
+                                           "AEP-MDZ.2-3-2027.MDZ-AEP.9-3-2027", "AEP-MDZ.3-3-2027.MDZ-AEP.10-3-2027",
+                                           "AEP-MDZ.4-3-2027.MDZ-AEP.11-3-2027"])
+        first = out["dates"][0]
+        self.assertEqual((first["date"], first["return"], first["price"], first["seller"], "link" in first),
+                         ("2027-03-01", "2027-03-10", 80, "JetSMART", True))
+
+    def test_dates_confirmed_on_a_stored_stay_in_the_range_before_cheaper_stays_outside_it(self):
+        self.sweep_by_trip({("2027-03-01", "2027-03-08"): 100, ("2027-03-02", "2027-03-09"): 101,
+                            ("2027-03-03", "2027-03-10"): 102})
+        stored = [{"outbound": "2027-03-04", "inbound": "2027-03-24", "price": 40},
+                  {"outbound": "2027-03-05", "inbound": "2027-03-25", "price": 41},
+                  {"outbound": "2027-03-06", "inbound": "2027-03-14", "price": 45}]
+        self.serve(ByDay({}, graph={"cheapflights": stored}))
+        tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-06", trip_days=7, max_trip_days=9)
+        self.assertIn("AEP-MDZ.6-3-2027.MDZ-AEP.14-3-2027", self.trips_searched())
+
+    def test_dates_confirmed_on_a_stored_stay_in_the_range_once_per_date_on_a_tie(self):
+        self.sweep_by_trip({("2027-03-01", "2027-03-08"): 290, ("2027-03-01", "2027-03-09"): 290,
+                            ("2027-03-02", "2027-03-09"): 300, ("2027-03-02", "2027-03-10"): 301,
+                            ("2027-03-03", "2027-03-10"): 302, ("2027-03-03", "2027-03-11"): 310})
+        self.serve(ByDay({}, graph={"cheapflights": []}))
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=7, max_trip_days=8)
+        self.assertEqual(self.trips_searched(), ["AEP-MDZ.1-3-2027.MDZ-AEP.8-3-2027", "AEP-MDZ.2-3-2027.MDZ-AEP.9-3-2027",
+                                           "AEP-MDZ.3-3-2027.MDZ-AEP.10-3-2027"])
+        self.assertEqual(out["dates"][0], {"date": "2027-03-01", "return": "2027-03-08", "price": 290,
+                                           "same_price_stays": [8]})
+
+    def test_dates_range_one_row_per_date_at_its_cheapest_stay(self):
+        prices = {("2027-03-01", "2027-03-08"): 100, ("2027-03-01", "2027-03-09"): 90, ("2027-03-01", "2027-03-10"): 90,
+                  ("2027-03-02", "2027-03-09"): 80, ("2027-03-02", "2027-03-10"): 85, ("2027-03-02", "2027-03-11"): 95}
+
+        def fetch(url):
+            out, back = sorted(days(url))
+            return page([row([leg("AR1400", "AEP", "MDZ", f"{out} 08:00", f"{out} 09:50", "Aerolíneas")],
+                             prices[(out, back)], 110)])
+        client.fetch = fetch
+        self.proxy_says["/budget"] = {"used_last_hour": 3, "blocked_at": "2026-11-10T11:00:00Z"}
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7, max_trip_days=9)
+        self.assertEqual(out["dates"], [{"date": "2027-03-02", "return": "2027-03-09", "price": 80},
+                                        {"date": "2027-03-01", "return": "2027-03-09", "price": 90,
+                                         "same_price_stays": [9]}])
+
+    def test_dates_sweep_every_stay_of_a_range(self):
+        prices = {("2027-03-01", "2027-03-08"): 100, ("2027-03-01", "2027-03-09"): 95,
+                  ("2027-03-02", "2027-03-09"): 120, ("2027-03-02", "2027-03-10"): None,
+                  ("2027-03-03", "2027-03-10"): None, ("2027-03-03", "2027-03-11"): None}
+        asked = []
+
+        def fetch(url):
+            pair = tuple(sorted(days(url)))
+            asked.append(pair)
+            if prices[pair] is None:
+                raise TimeoutError("simulated")
+            return page([row([leg("AR1400", "AEP", "MDZ", f"{pair[0]} 08:00", f"{pair[0]} 09:50", "Aerolíneas")],
+                             prices[pair], 110)])
+        client.fetch = fetch
+        query, sweep_days, stays = params.date_search("AEP", "MDZ", "2027-03-01", "2027-03-03", 7, 1, "ANY", "USD", 8)
+        rows, missing = search.dates(query, sweep_days, stays)
+        self.assertEqual(sorted(asked), sorted(prices))
+        self.assertEqual(sorted(rows), [("2027-03-01", "2027-03-08", 100), ("2027-03-01", "2027-03-09", 95),
+                                        ("2027-03-02", "2027-03-09", 120)])
+        self.assertEqual(missing, ["2027-03-02", "2027-03-03"])
 
 
     def two_cheaper_metasearch_fares(self):

@@ -15,6 +15,7 @@ def main():
     d = sub.add_parser("dates", help="lowest price per departure date in a range")
     d.add_argument("origin"), d.add_argument("destination"), d.add_argument("start_date"), d.add_argument("end_date")
     d.add_argument("trip_days", nargs="?", type=int)
+    d.add_argument("max_trip_days", nargs="?", type=int, help="the longest stay: every stay from trip_days to it")
     d.add_argument("--limit", type=int, default=10)
     a = sub.add_parser("airports", help="finds airports by code or name")
     a.add_argument("query")
@@ -77,7 +78,8 @@ def _flights(out):
 def _dates(out):
     for row in out["dates"]:
         seller = f"  from {row['seller']}" if row.get("seller") else ""
-        yield f"{row['date']}" + (f" > {row['return']}" if "return" in row else "") + f"  {out['currency']} {row['price']:.0f}{seller}"
+        same = f"  same price at {', '.join(map(str, row['same_price_stays']))} days" if row.get("same_price_stays") else ""
+        yield f"{row['date']}" + (f" > {row['return']}" if "return" in row else "") + f"  {out['currency']} {row['price']:.0f}{seller}{same}"
         if row.get("link"):
             yield f"  {row['site']}  {row['link']}" if row.get("site") else f"  {row['link']}"
 
