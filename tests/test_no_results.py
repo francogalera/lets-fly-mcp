@@ -119,6 +119,25 @@ class Horizon(Pages):
         self.assertEqual(self.error(tools.cheapest_dates("EZE", "JFK", "2027-09-20", "2027-09-21", trip_days=10)),
                          ("invalid_request", "trip_days", "Start the range by 2027-09-16, or shorten trip_days", 0))
 
+    def test_dates_range_is_checked_before_any_page(self):
+        for arguments, expected in (
+                ({"max_trip_days": 9}, ("invalid_request", "max_trip_days", "Set trip_days to the shortest stay", 0)),
+                ({"trip_days": 7, "max_trip_days": 5}, ("invalid_request", "max_trip_days", "Set max_trip_days to 7 or more", 0)),
+                ({"trip_days": 7, "max_trip_days": 15}, ("invalid_request", "max_trip_days", "Set max_trip_days to 14 or less", 0)),
+                ({"trip_days": 3, "max_trip_days": 8}, ("invalid_request", "end_date", "End the range on 2027-09-18 or earlier", 0)),
+                ({"trip_days": 3, "max_trip_days": 10}, ("invalid_request", "max_trip_days", "Start the range by 2027-09-16, or shorten max_trip_days", 0))):
+            start, end = ("2027-09-10", "2027-09-20") if arguments.get("max_trip_days") == 8 else ("2027-09-20", "2027-09-21")
+            out = tools.cheapest_dates("EZE", "JFK", start, end, **arguments)
+            self.assertIn("error", out, arguments)
+            self.assertEqual(self.error(out), expected, arguments)
+
+    def test_dates_range_that_loads_nothing_counts_pages(self):
+        def down(url):
+            raise TimeoutError("simulated")
+        client.fetch = down
+        message = tools.cheapest_dates("EZE", "JFK", "2027-09-01", "2027-09-02", trip_days=7, max_trip_days=8)["error"]["message"]
+        self.assertTrue(message.startswith("None of the 4 pages loaded"), message)
+
 
 class UnreadableRow(Pages):
     def test_a_row_too_short_to_read_is_skipped_and_the_others_stay(self):

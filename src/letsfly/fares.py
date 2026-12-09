@@ -4,11 +4,14 @@ import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from datetime import date
 
 from letsfly import airports, errors, metasearch, search
 
 # Google's cheapest dates miss those where an agency undercuts it, so the dates other users found cheapest join them
 GOOGLE_TOP, STORED_TOP = 3, 2
+# Stored trips come in any stay: with a range, more of them leave some whose stay is in it
+STORED_RANGE_ROWS = 50
 # A search that found nothing still heard every seller; one that failed did not
 NONE_FOUND = (search.NoFlights, search.NoReturnFlights, search.NoRoundTripFare, search.FilteredOut)
 # The metasearch runs one search at a time; its own threads keep Google's pages from waiting on it
@@ -53,6 +56,7 @@ class Dates:
     sweep: list
     missing: list
     lowest: dict = field(default_factory=dict)
+    ties: dict = field(default_factory=dict)
     cost: int = 0
     every: bool = False
     pause: int | None = None
@@ -323,13 +327,15 @@ def _filtered_out(max_stops, codes, hours, limits):
                               names[0] if len(names) == 1 else None)
 
 
-def dates(query, days, trip_days, adults, max_stops, live):
-    """Google's sweep of the range, then its best dates confirmed live on every seller. live=False sweeps alone."""
-    sweep, missing = search.dates(query, days, trip_days)
+def dates(query, days, stays, adults, max_stops, live):
+    """Google's sweep of the range over every stay, one row per date at its cheapest stay, then its best dates
+    confirmed live on every seller. live=False sweeps alone."""
+    pairs, missing = search.dates(query, days, stays)
+    sweep, ties = _per_date(pairs)
     trip = _trip(query) if live and sweep else None
-    out = Dates(sweep, missing)
+    out = Dates(sweep, missing, ties=ties)
     if trip:
-        out.lowest, out.cost, out.every, out.pause, error = LIVE.submit(_confirm, trip, sweep, adults, max_stops).result()
+        out.lowest, out.cost, out.every, out.pause, error = LIVE.submit(_confirm, trip, sweep, stays, adults, max_stops).result()
         if error:
             _log(error)
         if not out.every and not out.pause:
@@ -342,30 +348,59 @@ def dates(query, days, trip_days, adults, max_stops, live):
     return out
 
 
-def _confirm(trip, sweep, adults, max_stops):
-    """The live lowest fare on the sweep's cheapest dates and on the departures other users found cheapest, whatever
-    their stay, searched one at a time on this thread with the sweep's return: ({day: offer}, cost, every date
-    searched, seconds until every seller is back, the error that stopped it). A stored price only picks a date: a date
-    whose live search does not beat the sweep keeps the sweep's."""
+def _per_date(pairs):
+    """Each date's cheapest (day, return, price), the shorter stay on a tie, in date order; and {day: the other stays
+    at that price, in days}."""
+    best, ties = {}, {}
+    for day, back, price in sorted(pairs, key=lambda p: (p[2], _stay(p))):
+        if day not in best:
+            best[day] = (day, back, price)
+        elif price == best[day][2]:
+            ties.setdefault(day, []).append(_stay((day, back, price)))
+    return [best[day] for day in sorted(best)], ties
+
+
+def _stay(pair):
+    day, back, _ = pair
+    return (date.fromisoformat(back) - date.fromisoformat(day)).days if back else 0
+
+
+def _confirm(trip, sweep, stays, adults, max_stops):
+    """The live lowest fare on the sweep's cheapest dates and on the trips other users found cheapest, searched one at
+    a time on this thread: ({(day, return): offer}, cost, every trip searched, seconds until every seller is back, the
+    error that stopped it). A stored trip keeps its return when its stay is one of a range's; else its price only
+    picks a date, searched with the sweep's return. A trip whose live search does not beat the sweep keeps the
+    sweep's fare."""
     origin, destination = trip[0][0], trip[0][1]
     backs = {day: back for day, back, _ in sweep}
-    candidates = [day for day, _, _ in sorted(sweep, key=lambda d: d[2])][:GOOGLE_TOP]
+    candidates = [(day, back) for day, back, _ in sorted(sweep, key=lambda d: d[2])][:GOOGLE_TOP]
     try:
         stored = metasearch.cheapflights(origin, destination, len(trip) == 2, min(backs), max(backs),
-                                         GOOGLE_TOP + STORED_TOP)
+                                         STORED_RANGE_ROWS if len(stays) > 1 else GOOGLE_TOP + STORED_TOP)
     except metasearch.MetasearchError:
         stored = []
-    for _, day in sorted((price, day) for day, _, price in stored if day in backs):
-        if len(candidates) < GOOGLE_TOP + STORED_TOP and day not in candidates:
-            candidates.append(day)
+    # a range's own stays go first: a cheaper stored trip on another stay is searched with a stay it was not priced on
+    picks = sorted((_pair(day, back, backs, stays) + (price,) for day, back, price in stored if day in backs),
+                   key=lambda pick: (not pick[1], pick[2]))
+    for pair, _, _ in picks:
+        if len(candidates) < GOOGLE_TOP + STORED_TOP and pair not in candidates:
+            candidates.append(pair)
     lowest, cost = {}, 0
-    for day in candidates:
-        legs = [(origin, destination, day)] + ([(destination, origin, backs[day])] if backs[day] else [])
-        result, spent, error, pause = _live(legs, adults, "ECONOMY", bool(backs[day]))
+    for day, back in candidates:
+        legs = [(origin, destination, day)] + ([(destination, origin, back)] if back else [])
+        result, spent, error, pause = _live(legs, adults, "ECONOMY", bool(back))
         cost += spent
         if error or pause != 0:
             return lowest, cost, False, pause, error
         kept = [o for o in result["offers"] if keeps(o, max_stops, set(), None, None)]
         if kept:
-            lowest[day] = min(kept, key=lambda o: o.price)
+            lowest[(day, back)] = min(kept, key=lambda o: o.price)
     return lowest, cost, True, 0, None
+
+
+def _pair(day, back, backs, stays):
+    """A stored trip as ((day, return) to search, whether that is its own return): its own when its stay is one of a
+    range's, else the sweep's."""
+    if len(stays) > 1 and back and _stay((day, back, None)) in stays:
+        return (day, back), True
+    return (day, backs[day]), False

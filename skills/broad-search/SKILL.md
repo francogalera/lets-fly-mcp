@@ -12,7 +12,7 @@ Start from the constraints the agent prompt defines. Each strategy says what it 
 Always, cheapest to try first:
 
 1. Airport groups. Search Buenos Aires as EZE,AEP and the destination country as all its airports at once (Dominican Republic PUJ,SDQ,STI,POP; Colombia CTG,BOG,MDE,BAQ,SMR,ADZ; Brazil northeast REC,SSA,FOR,NAT,MCZ). Then narrow down to what came back best.
-2. Flexible dates. cheapest_dates over the whole window; if the stay is not fixed, compare trip_days 7, 10 and 14.
+2. Flexible dates. One cheapest_dates over the whole window per route, with the stay the agent prompt says: a range of stays in one call with max_trip_days.
 
 When no constraint rules out what they add:
 

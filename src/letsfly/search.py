@@ -290,15 +290,17 @@ class _Health:
     skipped: int = 0
 
 
-def dates(search, days, trip_days=None):
-    """Cheapest price per departure day, one page each: ([(day, return day or None, price)], days that failed)."""
+def dates(search, days, stays=(None,)):
+    """Cheapest price per departure day and stay (None: one way), one page each: ([(day, return day or None, price)],
+    days with a page that failed)."""
     if len(days) > MAX_DATES:
         raise models.ValidationError(
             f"The range has {len(days)} dates and the limit is {MAX_DATES}: each date costs a whole Google page",
             "end_date", f"Split the range into searches of {MAX_DATES} dates or fewer")
     health = _Health(threading.Lock())
-    outcomes = list(POOL.map(lambda day: _price_day(search, day, trip_days, health), days))
-    return _collect(outcomes, len(days), health.skipped)
+    pairs = [(day, stay) for stay in stays for day in days]
+    outcomes = list(POOL.map(lambda pair: _price_day(search, *pair, health), pairs))
+    return _collect(outcomes, len(pairs), health.skipped, "dates" if len(stays) == 1 else "pages")
 
 
 def _price_day(search, day, trip_days, health):
@@ -348,7 +350,7 @@ def _decode_all(data):
     return found
 
 
-def _collect(outcomes, total, skipped):
+def _collect(outcomes, total, skipped, what="dates"):
     """The priced days; raises when nothing priced and too many days never loaded to call it "no flights"."""
     results = [day.price for day in outcomes if day.price is not None]
     attempted = [day for day in outcomes if day.attempted]
@@ -362,17 +364,17 @@ def _collect(outcomes, total, skipped):
     why = "; ".join(reasons)
     if not results and (everything_failed or tripped):
         if everything_failed:
-            message = f"None of the {total} dates loaded. Why: {why}"
+            message = f"None of the {total} {what} loaded. Why: {why}"
         else:
-            message = f"No price for any of the {total} dates. Why: {why or 'the dates that loaded had no flights'}"
+            message = f"No price for any of the {total} {what}. Why: {why or f'the {what} that loaded had no flights'}"
         if tripped:
-            message += (f". Stopped after {len(attempted)} of {total} dates, {skipped} skipped: when no page at all "
+            message += (f". Stopped after {len(attempted)} of {total} {what}, {skipped} skipped: when no page at all "
                         "loads, every date fails the same way and each one costs several requests")
         # The consent page is one of the pages without ds:1, so the hint needs some of those
         no_payload = any(day.failure == NO_PAYLOAD for day in failed)
         raise error(message + (CONSENT_HINT if (blocked or tripped) and no_payload else ""))
     if not results and failed and len(failed) >= loaded:
         raise (SearchUnreadable if blocked else SearchError)(
-            f"No price for any of the {total} dates, and {len(failed)} of the {len(attempted)} tried did not load: "
+            f"No price for any of the {total} {what}, and {len(failed)} of the {len(attempted)} tried did not load: "
             f"the {loaded} that loaded are too few to say there are no flights. Why: {why}")
-    return results, [day.day for day in outcomes if day.failure]
+    return results, sorted({day.day for day in outcomes if day.failure})

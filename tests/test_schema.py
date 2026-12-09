@@ -105,6 +105,13 @@ class OutputSchema(unittest.TestCase):
         self.assertIn("note", out)
         self.fits("cheapest_dates", out)
 
+    def test_dates_range_fits(self):
+        client.fetch = lambda url: page([REGIONAL, NIGHT])
+        out = tools.cheapest_dates("EZE", "BOS", "2026-12-10", "2026-12-12", trip_days=7, max_trip_days=9)
+        self.assertEqual(sorted(r["same_price_stays"] for r in out["dates"]), [[8, 9]] * 3)
+        self.fits("cheapest_dates", out)
+        self.assertIn("dates[].same_price_stays", dict(fields(self.schemas["cheapest_dates"])))
+
     def test_joined_flights_fit(self):
         session = fake_metasearch.Session(fake_metasearch.ONE_WAY)
         replies = iter([None, None, {"used_last_hour": 12, "blocked_at": "2026-12-01T09:00:00Z"}])

@@ -16,12 +16,12 @@ Ask a new agent session for flights in plain words: the `flights` MCP searches t
 
 Or search from any terminal:
 
-    flights search ORIGIN DESTINATION DATE [RETURN]    flights on a date, or a round trip
-    flights dates ORIGIN DESTINATION START END [DAYS]  lowest price per departure date, for a stay of DAYS
-    flights airports QUERY                             airports by code, city or name
-    flights update                                     install the latest release (see Update)
-    flights rollback                                   back to the previous version
-    flights --help                                     every command
+    flights search ORIGIN DESTINATION DATE [RETURN]               flights on a date, or a round trip
+    flights dates ORIGIN DESTINATION START END [DAYS [MAX_DAYS]]  lowest price per departure date, for a stay of DAYS (or DAYS to MAX_DAYS)
+    flights airports QUERY                                        airports by code, city or name
+    flights update                                                install the latest release (see Update)
+    flights rollback                                              back to the previous version
+    flights --help                                                every command
 
 Each search command takes `--json`, which prints what the agent gets.
 

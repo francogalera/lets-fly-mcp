@@ -106,6 +106,7 @@ DateRow = TypedDict("DateRow", {
     "date": Annotated[str, "Departure date, YYYY-MM-DD"],
     "return": NotRequired[Annotated[str, "Return date, with trip_days"]],
     "price": Annotated[float, "Lowest fare for all adults that day; with trip_days, for the round trip"],
+    "same_price_stays": NotRequired[Annotated[list[int], "Other stays in days with this price, longer than this row's"]],
     "seller": NotRequired[Annotated[str, Range(le=metasearch.NAME_MAX), "Who sells the fare at price, on a date searched live"]],
     "site": NotRequired[Annotated[str | None, "Domain where it is bought; null when unknown"]],
     "link": NotRequired[Annotated[str, "Short local link to the fare at price"]],
@@ -116,7 +117,7 @@ class DatesResult(TypedDict):
     currency: Currency
     count: Annotated[int, "Rows in dates"]
     dates: Annotated[list[DateRow], "Cheapest first"]
-    missing_dates: NotRequired[Annotated[list[str], "Dates whose page failed: unknown, not without flights"]]
+    missing_dates: NotRequired[Annotated[list[str], "Dates with a page that failed: unknown, not without flights"]]
     note: NotRequired[Annotated[str, "Why fares may be missing: no page had fares, or some sellers did not answer"]]
     sellers: Annotated[Literal["all", "some"], SELLERS]
     all_sellers_in: Annotated[int | None, "Seconds until a search sees every seller again: 0 with sellers all; null when unknown, and note says why"]
@@ -460,11 +461,14 @@ def cheapest_dates(
     max_stops: Stops = "ANY",
     currency: CurrencyCode = "USD",
     limit: Annotated[int, Range(1, 60)] = 10,
+    max_trip_days: Annotated[int | None, Range(1), "Longest stay: every stay from trip_days to it, 8 at most"] = None,
 ) -> DatesResult:
     """Lowest price per departure date, cheapest first, 93 dates at most: a sweep of every date, with its best dates
     searched live on every seller (seller, site and link: a live fare that beat the sweep). price: for all adults,
-    for the round trip with trip_days. missing_dates: their page failed, so they are unknown, not empty."""
-    return _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live=True)
+    for the round trip with trip_days. With max_trip_days, each date at its cheapest stay, return says which.
+    missing_dates: a page failed, so they are unknown, not empty."""
+    return _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live=True,
+                  max_trip_days=max_trip_days)
 
 
 @replies
@@ -474,14 +478,18 @@ def google_dates(origin, destination, start_date, end_date, trip_days=None, adul
     return _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live=False)
 
 
-def _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live):
-    query, days = params.date_search(origin, destination, start_date, end_date, trip_days, adults, max_stops,
-                                     currency)
-    found = fares.dates(query, days, trip_days, adults, max_stops, live)
-    rows = {day: {"date": day, **({"return": back} if back else {}), "price": price} for day, back, price in found.sweep}
-    for day, offer in found.lowest.items():
+def _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live,
+           max_trip_days=None):
+    query, days, stays = params.date_search(origin, destination, start_date, end_date, trip_days, adults, max_stops,
+                                            currency, max_trip_days)
+    found = fares.dates(query, days, stays, adults, max_stops, live)
+    rows = {day: {"date": day, **({"return": back} if back else {}), "price": price} | (
+        {"same_price_stays": found.ties[day]} if day in found.ties else {}) for day, back, price in found.sweep}
+    for (day, back), offer in found.lowest.items():
         if offer.price < rows[day]["price"]:
-            rows[day] |= {"price": offer.price, "seller": offer.sellers[0][0], "site": offer.site} | (
+            rows[day].pop("same_price_stays", None)
+            rows[day] |= ({"return": back} if back else {}) | {
+                "price": offer.price, "seller": offer.sellers[0][0], "site": offer.site} | (
                 {"link": offer.link} if offer.link else {})
     rows = sorted(rows.values(), key=lambda r: r["price"])[:limit]
     out = {"currency": query.currency, "count": len(rows), "dates": rows}
