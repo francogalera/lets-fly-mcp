@@ -57,6 +57,9 @@ Fee = Annotated[float | Literal["included"], "included in the fare, or the fee t
 Adds = Literal["nonstop", "single_ticket", "carry_on", "checked_bag", "other_airport"]
 
 TIMES = 5
+# The terminal lines other times and itineraries up in columns, so it takes them as rows; the agent's reply keeps
+# one line each
+ROWS = False
 
 
 class Flight(TypedDict):
@@ -395,10 +398,11 @@ def _reply(found, query, currency, limit, extra=None, every=False, avoid=frozens
         rows = []
         for fare, adds, times in picked:
             row = full(fare) | ({"adds": adds} if adds else {})
-            rows.append(row | ({"times": [_time(full(t)) for t in times[:TIMES]], "times_total": len(times)}
+            rows.append(row | ({"times": [full(t) if ROWS else _time(full(t)) for t in times[:TIMES]],
+                                "times_total": len(times)}
                                if times else {}))
         out = {"currency": currency, "count": len(rows), "flights": rows,
-               "others": [_line(full(f)) for f in rest[:limit]], "others_total": len(rest)}
+               "others": [full(f) if ROWS else _line(full(f)) for f in rest[:limit]], "others_total": len(rest)}
     if found.matrix:
         out["by_airline"] = _by_airline(found.matrix, avoid)
     out |= extra or {}

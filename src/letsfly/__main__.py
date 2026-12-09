@@ -15,7 +15,8 @@ def main():
     f.add_argument("origin"), f.add_argument("destination")
     f.add_argument("date", help="YYYY-MM-DD, or months: mar, or mar-apr, each the next one to come")
     f.add_argument("return_date", nargs="?")
-    f.add_argument("--limit", type=int, default=3)
+    f.add_argument("--limit", type=int, metavar="N", help="also show the next N cheapest flights; with --json, the "
+                                                         "lines in others, 3 by default")
     f.add_argument("--stay", type=_stay, metavar="DAYS", help="with months: round trips of DAYS, 14 or 14-21")
     f.add_argument("--dates", type=_count, metavar="N", help="with months: how many of the cheapest dates to search, 3 "
                                                               "by default")
@@ -38,12 +39,25 @@ def main():
     if args["command"] == "audit":
         return audit.main(args["only"])
     command, as_json = args.pop("command"), args.pop("json")
+    before, tools.ROWS = tools.ROWS, not as_json
+    try:
+        return _run(f, command, args, as_json)
+    finally:
+        tools.ROWS = before
+
+
+def _run(f, command, args, as_json):
+    show = 0
+    if command == "search":
+        # One more row than shown gives the price the line about the rest quotes
+        show = args["limit"] or 0
+        args["limit"] = 3 if as_json and args["limit"] is None else max(show, 1)
     if command == "search":
         months, stay, count = _months(args["date"]), args.pop("stay"), args.pop("dates")
         if months and args["return_date"]:
             f.error("months take no RETURN: --stay sets the length of the trip")
         if months:
-            return _by_months(args, months, stay or (None, None), count or 3, as_json)
+            return _by_months(args, months, stay or (None, None), count or 3, as_json, show)
         if stay or count:
             f.error("--stay and --dates go with months, for example: mar-apr --stay 14")
     if command == "dates":
@@ -53,10 +67,10 @@ def main():
     if as_json:
         print(json.dumps(out, ensure_ascii=False, indent=1))
         return
-    print("\n".join(_text(command, out, args)))
+    print("\n".join(_text(command, out, args, show=show)))
 
 
-def _by_months(args, months, stay, count, as_json):
+def _by_months(args, months, stay, count, as_json, show):
     """The sweep of the months, then a search of each of its count cheapest dates, one after another."""
     origin, destination = args["origin"], args["destination"]
     sweep = tools.cheapest_dates(origin, destination, *months, trip_days=stay[0], max_trip_days=stay[1], limit=count)
@@ -69,16 +83,16 @@ def _by_months(args, months, stay, count, as_json):
     if not rows:
         print("\n".join(_text("dates", sweep, args)))
         return
-    widths = _widths([_leg(label, leg) for reply in replies for row in reply.get("flights", [])
-                      for label, leg in _directions(row)])
+    widths = _widths([line for reply in replies if "flights" in reply for _, items in _blocks(reply, show)
+                      for line in items if isinstance(line, list)])
     lines = []
     for row, reply in zip(rows, replies):
         lines += [_day(row["date"]) + (f" → {_day(row['return'])}" if row.get("return") else ""), "",
-                  *_text("search", reply, args, widths), ""]
+                  *_text("search", reply, args, widths, show), ""]
     print("\n".join(lines + list(_notes(sweep))).rstrip())
 
 
-def _text(command, out, args, widths=None):
+def _text(command, out, args, widths=None, show=0):
     """The lines a reply prints: one line when it found nothing, an error as JSON, else its rows and footer."""
     if out.get("error", {}).get("type") in NOTHING:
         return [". ".join(filter(None, (out["error"]["message"], out["error"].get("hint"))))]
@@ -89,10 +103,9 @@ def _text(command, out, args, widths=None):
     if command == "dates" and not out["dates"]:
         # Its note tells the agent which tool to try next, which a terminal user has no use for
         return ["No fares found for these dates"] + [line for line in _notes(out) if line.startswith("Unknown")]
-    lines = list(_flights(out, widths) if command in ("search", "meta") else TEXT[command](out))
+    lines = list(_flights(out, widths, show) if command in ("search", "meta") else TEXT[command](out))
     if command in ("search", "meta"):
-        total = out["count"] + out.get("others_total", 0)
-        lines.append(f"{total} option{'s' * (total != 1)} · {out['currency']} for 1 adult")
+        lines.append(f"{out['count']} option{'s' * (out['count'] != 1)} · {out['currency']} for 1 adult")
     elif command == "dates" and out["dates"]:
         lines.append(f"{out['count']} date{'s' * (out['count'] != 1)} · {out['currency']} for 1 adult")
     lines += _notes(out)
@@ -123,23 +136,52 @@ GOOGLE = "Google Flights (the link lists where to buy)"
 BAGS = {0: "no", 1: "yes", None: "not reported"}
 
 
-def _flights(out, widths=None):
-    """Each option as a numbered block whose legs line up in columns, then the other itineraries numbered on."""
-    rows = out["flights"]
-    legs = _columns([_leg(label, leg) for row in rows for label, leg in _directions(row)], widths)
-    for n, row in enumerate(rows, 1):
+def _flights(out, widths=None, show=0):
+    """Each option as a numbered block whose legs, and those of its other times, line up in columns; then the next
+    show cheapest itineraries the same way under a title, and one line about the rest."""
+    blocks = _blocks(out, show)
+    widths = widths or _widths([line for _, items in blocks for line in items if isinstance(line, list)])
+    for n, (row, items) in enumerate(blocks, 1):
+        if n == out["count"] + 1:
+            yield "More flights, cheapest first:"
         yield f"{n}  " + "  ·  ".join(_heading(row, out["currency"]))
-        for _ in _directions(row):
-            yield f"   {next(legs)}"
-        if row.get("link"):
-            yield f"   {row['link']}"
-        yield from (f"   also at this fare: {time}" for time in row.get("times", []))
-        if row.get("times_total", 0) > len(row.get("times", [])):
-            yield f"   and {row['times_total'] - len(row['times'])} more times at this fare"
+        yield from (f"   {_pad(line, widths) if isinstance(line, list) else line}" for line in items)
         yield ""
-    yield from (f"{n}  {line}" for n, line in enumerate(out.get("others", []), len(rows) + 1))
-    if out.get("others"):
-        yield ""
+    rest = out.get("others_total", 0) - (len(blocks) - out["count"])
+    if rest > 0:
+        more = f"{rest} more flight{'s' * (rest > 1)}"
+        cheapest = out["others"][0].get("price") if not show and out.get("others") else None
+        if show:
+            yield f"{more}: a higher --limit shows them"
+        else:
+            price = f" from {out['currency']} {cheapest:.0f}" if cheapest is not None else ""
+            yield f"{more}{price}: --limit 5 shows {'them' if rest > 1 else 'it'}"
+
+
+def _blocks(out, show):
+    rows = out["flights"] + [row for row in out.get("others", [])[:show] if isinstance(row, dict)]
+    return [(row, _items(row)) for row in rows]
+
+
+def _items(row):
+    """An option's lines below its heading: a leg is a list of columns ending in its link, the rest plain text. Another
+    time shows only the directions it does not share with the option."""
+    items = [_leg(label, leg) + [""] for label, leg in _directions(row)]
+    if row.get("link"):
+        items.append(row["link"])
+    times = row.get("times", [])
+    if times:
+        items.append("also at this fare:")
+    for time in times:
+        if isinstance(time, str):
+            items.append(time)
+            continue
+        legs = [(label, leg) for (label, leg), (_, mine) in zip(_directions(time), _directions(row))
+                if (leg["flights"], leg["depart"]) != (mine["flights"], mine["depart"])] or _directions(time)
+        items += [_leg(label, leg) + [time.get("link", "") if leg is legs[-1][1] else ""] for label, leg in legs]
+    if row.get("times_total", 0) > len(times):
+        items.append(f"and {row['times_total'] - len(times)} more times at this fare")
+    return items
 
 
 def _heading(row, currency):
@@ -189,6 +231,10 @@ def _day(text):
 
 def _widths(lines):
     return [max(map(len, column)) for column in zip(*lines)] if lines else []
+
+
+def _pad(line, widths):
+    return "  ".join([c.ljust(w) for c, w in zip(line[:-1], widths)] + line[-1:]).rstrip()
 
 
 def _columns(lines, widths=None):
