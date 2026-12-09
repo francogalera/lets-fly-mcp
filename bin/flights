@@ -22,6 +22,7 @@ PROXY_IMAGE="lets-fly-proxy:$(cat "$HERE/docker/proxy.py" "$HERE/docker/Dockerfi
 ALLOW=www.google.com,api.turismocity.com
 METASEARCH=api.turismocity.com
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/flights/egress.log"
+ERRORS="${XDG_STATE_HOME:-$HOME/.local/state}/flights/errors.log"
 # Not XDG_STATE_HOME: the service and some clients start without it, and every caller must find the same folder
 LINKS="$HOME/.local/state/flights/links"
 BUDGET="$HOME/.local/state/flights/metasearch-budget.log"
@@ -35,7 +36,8 @@ usage() {
 usage: flights COMMAND [ARGS]
 
   search ORIGIN DESTINATION DATE [RETURN]               flights on one date from every seller, cheapest first
-  dates ORIGIN DESTINATION START END [DAYS [MAX_DAYS]]  lowest price per departure date
+  search ORIGIN DESTINATION MONTHS [--stay DAYS]        every date of the whole months (mar, mar-apr); --stay 14 or 14-21 for round trips
+  dates ORIGIN DESTINATION START END [--stay DAYS]      lowest price per departure date; --stay 14 or 14-21 for round trips
   airports QUERY                                        airports by code, city or name
   meta ORIGIN DESTINATION DATE [RETURN]                 development: the metasearch alone for one trip (spends 1 search)
   audit [filters]                                       live data checks: pair prices, dates, a burst, the filters
@@ -142,18 +144,22 @@ start_proxy() {
 # $1: mcp or cli. The rest is the command inside the container. Called with &, and exec makes $! docker itself,
 # which passes a signal on to the core
 run_core() {
-  local mode="$1" opts=()
+  local mode="$1" opts=() record=("$LINKS" "$COMMAND-$$")
   shift
   if [ "$mode" = mcp ]; then
     opts=(-i)
-  elif [ -t 1 ]; then
-    opts=(-e "COLUMNS=$(tput cols 2>/dev/null || echo 120)" -e FORCE_COLOR=1)
+  else
+    # The MCP client keeps the core's stderr in its log; a terminal would show a failed source as raw JSON
+    record+=("$ERRORS")
+    if [ -t 1 ]; then
+      opts=(-e "COLUMNS=$(tput cols 2>/dev/null || echo 120)" -e FORCE_COLOR=1)
+    fi
   fi
   exec docker run --rm --init --pull never ${opts[@]+"${opts[@]}"} --name "$SESSION-core" --label "flights.pid=$$" \
     --network "$SESSION" -e "HTTPS_PROXY=$PROXY" -e "https_proxy=$PROXY" -e "HTTP_PROXY=$PROXY" -e "http_proxy=$PROXY" \
     -e FLIGHTS_LINKS=1 --read-only --tmpfs /tmp:size=64m --cap-drop=ALL --security-opt=no-new-privileges \
     --memory=512m --pids-limit=128 \
-    "$IMAGE" "$@" 2> >(python3 -I "$HERE/src/letsfly/links.py" record "$LINKS" "$COMMAND-$$")
+    "$IMAGE" "$@" 2> >(python3 -I "$HERE/src/letsfly/links.py" record "${record[@]}")
 }
 
 case "${1:-}" in

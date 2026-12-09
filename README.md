@@ -17,11 +17,14 @@ Ask a new agent session for flights in plain words: the `flights` MCP searches t
 Or search from any terminal:
 
     flights search ORIGIN DESTINATION DATE [RETURN]               flights on a date, or a round trip
-    flights dates ORIGIN DESTINATION START END [DAYS [MAX_DAYS]]  lowest price per departure date, for a stay of DAYS (or DAYS to MAX_DAYS)
+    flights search ORIGIN DESTINATION MONTHS [--stay DAYS]        every date of the whole months (mar, mar-apr); --stay 14 or 14-21 for round trips
+    flights dates ORIGIN DESTINATION START END [--stay DAYS]      lowest price per departure date; --stay 14 or 14-21 for round trips
     flights airports QUERY                                        airports by code, city or name
     flights update                                                install the latest release (see Update)
     flights rollback                                              back to the previous version
     flights --help                                                every command
+
+To find the cheapest time to travel, give months instead of a date: `flights search LHR JFK mar-apr --stay 14-21` checks every day from March 1 to April 30 for trips of 14 to 21 days and shows you the flights on the 3 cheapest dates. Add `--dates 5` to see 5 dates, use `--stay 14` for exactly 14 days, or leave out `--stay` for one-way flights. You always get the next months to come: a month that has passed means next year's, and the current month starts today.
 
 Each search command takes `--json`, which prints what the agent gets.
 

@@ -58,6 +58,33 @@ class Record(unittest.TestCase):
                 self.assertEqual(f.read(), f"{links.key(URL)}\t{URL}\n{links.key(SELLER)}\t{SELLER}\n")
             self.assertEqual(passthrough.getvalue(), "Traceback (most recent call last):\n")
 
+    def test_diagnostics_a_failed_source_goes_to_the_log_and_the_rest_to_the_terminal(self):
+        failed = '{"type": "metasearch_timeout", "message": "The metasearch did not answer"}\n'
+        with tempfile.TemporaryDirectory() as root:
+            log, passthrough = os.path.join(root, "state", "errors.log"), io.StringIO()
+            links.record(io.StringIO(line(URL) + failed + "Warning: ask first\nTraceback (most recent call last):\n"),
+                         os.path.join(root, "x.tsv"), passthrough, diagnostics=log)
+            self.assertEqual(passthrough.getvalue(), "Warning: ask first\nTraceback (most recent call last):\n")
+            with open(log, encoding="utf-8") as f:
+                self.assertEqual(f.read(), failed)
+
+    def test_diagnostics_without_a_log_a_failed_source_passes_through_as_the_mcp_needs(self):
+        failed = '{"type": "metasearch_timeout"}\n'
+        with tempfile.TemporaryDirectory() as root:
+            passthrough = io.StringIO()
+            links.record(io.StringIO(failed), os.path.join(root, "x.tsv"), passthrough)
+            self.assertEqual(passthrough.getvalue(), failed)
+
+    def test_diagnostics_a_log_it_cannot_write_shows_the_line_instead(self):
+        failed = '{"type": "metasearch_timeout"}\n'
+        with tempfile.TemporaryDirectory() as root:
+            blocker = os.path.join(root, "state")
+            open(blocker, "w").close()
+            passthrough = io.StringIO()
+            links.record(io.StringIO(failed + failed), os.path.join(root, "x.tsv"), passthrough,
+                         diagnostics=os.path.join(blocker, "errors.log"))
+            self.assertEqual(passthrough.getvalue(), failed + failed)
+
     def test_a_session_without_links_leaves_no_file(self):
         with tempfile.TemporaryDirectory() as root:
             links.record(io.StringIO("nothing\n"), os.path.join(root, "2027", "x.tsv"), io.StringIO())
