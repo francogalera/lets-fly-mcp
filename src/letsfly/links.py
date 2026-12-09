@@ -54,13 +54,15 @@ def session_file(root, name, now=None):
     return os.path.join(root, time.strftime("%Y/%m/%d", now), f"{time.strftime('%H%M%S', now)}-{name}.tsv")
 
 
-def record(lines, path, passthrough, index=None):
+def record(lines, path, passthrough, index=None, diagnostics=None):
     """Appends "<id>\\t<url>" for each valid LINK line, once per id, to path, which is made at the first link, and to
-    index when given; every other line goes to passthrough. It never stops reading: the core's stderr has no other
-    reader."""
+    index when given; a line starting with { (a source that failed, fares._log) goes to diagnostics when given, and
+    every other line to passthrough. It never stops reading: the core's stderr has no other reader."""
     seen, out, broken, unindexed = set(), None, False, False
     try:
         for line in lines:
+            if diagnostics and line.startswith("{") and _diagnose(diagnostics, line):
+                continue
             found = LINE.fullmatch(line)
             if not found or not valid(*found.groups()):
                 passthrough.write(line)
@@ -97,6 +99,17 @@ def record(lines, path, passthrough, index=None):
                 out.close()
             except OSError:
                 pass
+
+
+def _diagnose(path, line):
+    """Appends line to path; False when it cannot, so the line shows rather than being lost."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as log:
+            log.write(line)
+        return True
+    except OSError:
+        return False
 
 
 class Index:
@@ -210,13 +223,13 @@ def ensure(wait=2.0):
 
 if __name__ == "__main__":
     command, args = (sys.argv[1:] or [""])[0], sys.argv[2:]
-    if command == "record":  # record ROOT NAME, from the core's stderr, which is UTF-8 whatever the host's locale
+    if command == "record":  # record ROOT NAME [DIAGNOSTICS], from the core's stderr, UTF-8 whatever the host's locale
         for stream in (sys.stdin, sys.stderr):
             stream.reconfigure(encoding="utf-8", errors="surrogateescape")
-        record(sys.stdin, session_file(*args), sys.stderr, os.path.join(args[0], INDEX))
+        record(sys.stdin, session_file(*args[:2]), sys.stderr, os.path.join(args[0], INDEX), (args[2:] or [None])[0])
     elif command == "serve":  # serve ROOT
         server(args[0]).serve_forever()
     elif command == "ensure":
         ensure()
     else:
-        sys.exit("usage: links.py record ROOT NAME | serve ROOT | ensure")
+        sys.exit("usage: links.py record ROOT NAME [DIAGNOSTICS] | serve ROOT | ensure")

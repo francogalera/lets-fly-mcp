@@ -60,7 +60,7 @@ logged "^-I /tmp/r/bin/budget.py split flights-[0-9-]* /tmp/.local/state/flights
 [ "$(cat /tmp/state/flights/egress.log)" = "2026-11-10T12:00:00Z ALLOW www.google.com:443 s" ] ||
   fail "sweep kept in the egress log: $(cat /tmp/state/flights/egress.log)"
 # One folder for every checkout, which the one link server reads
-logged "^-I /tmp/r/src/letsfly/links.py record /tmp/.local/state/flights/links search-[0-9]*\$" ||
+logged "^-I /tmp/r/src/letsfly/links.py record /tmp/.local/state/flights/links search-[0-9]* /tmp/state/flights/errors.log\$" ||
   fail "links recorded elsewhere: $(cat /tmp/python3.log)"
 # Installed, the launcher runs through current, and its own files must keep that path: an update moves it
 ln -s /tmp/r /tmp/current

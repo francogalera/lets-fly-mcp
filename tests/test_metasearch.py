@@ -739,31 +739,58 @@ class SharedBudgetClient(unittest.TestCase):
                 self.assertIsNone(self.ask(status, body, fails)[0])
 
 
+ONE_ROW = {"currency": "USD", "count": 1, "others": [], "others_total": 0, "sellers": "all", "all_sellers_in": 0,
+           "cost": 1, "flights": [{
+               "price": 720.0, "airlines": "JetSMART", "bags": {"carry_on": None, "checked": None}, "seller": None,
+               "site": "google.com", "out": {"route": "EZE-BOS", "flights": "JA709", "depart": "2026-12-10 05:50",
+                                             "arrive": "2026-12-10 20:30", "hours": 16.7, "layovers": [],
+                                             "operated_by": None}}]}
+
+
 class Terminal(Base):
     def terminal(self, *argv):
-        out = io.StringIO()
-        with mock.patch.object(sys, "argv", ["flights", *argv]), contextlib.redirect_stdout(out):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["flights", *argv]), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
             __main__.main()
+        self.err = err.getvalue()
         return out.getvalue()
+
+    def replied(self, tool, reply, *argv):
+        """The text main prints for reply, as if tool had answered it."""
+        with mock.patch.object(tools, tool, return_value=reply):
+            return self.terminal(*argv).splitlines()
 
     def test_the_terminal_says_what_a_metasearch_search_cost(self):
         self.serve(fake.Session())
         self.proxy_says = {"/budget/spend": {"used_last_hour": 1}}
         printed = self.terminal("meta", "EZE", "MAD", "2027-04-14", "2027-04-28", "--limit", "1")
-        self.assertTrue(printed.startswith("USD 800  JetSMART, Air Europa  from Agency B  (separate tickets)"))
+        self.assertTrue(printed.startswith("1  USD 800  JetSMART, Air Europa  ·  Agency B"))
         self.assertTrue(printed.rstrip().endswith("Cost: 1 search; streak of 0 s, of a safe 240 s"))
         self.assertEqual(json.loads(self.terminal("meta", "EZE", "MAD", "2027-04-14", "--json"))["cost"], 1)
 
-    def test_the_terminal_prints_hostile_names_plain_and_each_site_before_its_link(self):
+    def test_the_terminal_prints_hostile_names_plain_and_the_site_with_its_seller(self):
         trip = fake.itinerary([fake.segment([fake.flight("JA3078", "AEP", "MDZ", "2027-03-05 20:00", "2027-03-05 21:50")], 110)],
                               [("Evil\x1b[2J\x9b31m\u202eAgency", 82.13)], url="https://\u0430pple.com/pay")
         self.serve(fake.Session(result=fake.body([trip], names={"JA": "Jet\x1b]0;x\x07SMART"})))
         printed = self.terminal("meta", "AEP", "MDZ", "2027-03-05").splitlines()
-        self.assertEqual(printed[0], "USD 82  Jet ]0;x SMART  from Evil [2J 31m Agency")
-        self.assertEqual(printed[2], "  xn--pple-43d.com  https://\u0430pple.com/pay")
+        self.assertTrue(printed[0].startswith("1  USD 82  Jet ]0;x SMART  ·  Evil [2J 31m Agency (xn--pple-43d.com)  ·  "))
+        self.assertEqual(printed[2], "   https://\u0430pple.com/pay")
         self.assertFalse([c for c in "".join(printed) if unicodedata.category(c) in ("Cc", "Cf")])
 
-    def test_the_cli_prints_times_and_lines(self):
+    def test_block_a_metasearch_round_trip_is_numbered_with_its_seller_bags_and_aligned_legs(self):
+        printed = self.terminal("meta", "EZE", "MAD", "2027-04-14", "2027-04-28").splitlines()
+        self.assertEqual(printed[:5], [
+            "1  USD 800  JetSMART, Air Europa  ·  Agency B (www.turismocity.com.ar)  ·  carry-on no, checked no  ·  "
+            "separate tickets",
+            "   Out   Wed 14 Apr  19:00 EZE → 16:40 MAD +1  19h42  1 stop: GRU 3h40 overnight  JA3070 UX26",
+            "   Back  Wed 28 Apr  12:10 MAD → 01:35 EZE +1  17h24  1 stop: GRU 3h20            UX25 JA3071",
+            "   https://www.turismocity.com.ar/flights/getredir?u=x",
+            ""])
+        self.assertEqual(printed[5], "2  USD 950  LATAM  ·  Agency C  ·  carry-on yes, checked no")
+        self.assertIn("   Out   Wed 14 Apr  23:55 EZE → 16:15 MAD +1  12h18  nonstop                     IB6844", printed)
+
+    def test_block_a_google_row_says_the_link_lists_where_to_buy(self):
         from test_decode import GLUED, NIGHT, REGIONAL
         from test_schema import GLUED_LATER
         real = client.fetch
@@ -773,20 +800,128 @@ class Terminal(Base):
             printed = self.terminal("search", "EZE", "BOS", "2026-12-10").splitlines()
         finally:
             client.fetch = real
-        self.assertEqual(printed[0], "USD 720  JetSMART, LATAM  (separate tickets)")
-        self.assertTrue(any(line.startswith("  also at this fare: 2026-12-10 09:50 > 2026-12-11 00:30 JA711 LA2504 16.7 h, "
-                                            "layovers SCL 175 min | http") for line in printed))
-        self.assertIn("USD 845  Aerolíneas Argentinas, Delta  adds: single_ticket, carry_on", printed)
-        at = printed.index("Other itineraries (1):")
-        self.assertTrue(printed[at + 1].startswith("  980.00 | American | google.com | bags 1/0 | EZE-JFK-BOS AA900 AA4357"))
+        self.assertEqual(printed[0], "1  USD 720  JetSMART, LATAM  ·  Google Flights (the link lists where to buy)  ·  "
+                                     "carry-on no, checked not reported  ·  separate tickets")
+        self.assertEqual(printed[1], "   Out   Thu 10 Dec  05:50 EZE → 20:30 BOS     16h42  1 stop: SCL 2h55"
+                                     "                               JA709 LA2502")
+        self.assertTrue(printed[3].startswith("   also at this fare: 2026-12-10 09:50 > 2026-12-11 00:30 JA711 LA2504"))
+        at = printed.index("2  USD 845  Aerolíneas Argentinas, Delta  ·  Google Flights (the link lists where to buy)  ·  "
+                           "carry-on yes, checked not reported  ·  adds single ticket, carry-on")
+        self.assertEqual(printed[at + 1], "   Out   Thu 10 Dec  19:40 EZE → 08:20 BOS +1  14h42  "
+                                          "1 stop: JFK/LGA 2h50 overnight airport change  AR1300 DL2100")
+        self.assertTrue(printed[at + 4].startswith("3  980.00 | American | google.com | bags 1/0 | EZE-JFK-BOS AA900"))
+        self.assertNotIn("Other itineraries (1):", printed)
 
-    def test_the_terminal_says_when_the_count_is_this_sessions_only_and_prints_the_warning(self):
+    def test_nothing_found_on_search_is_one_line_and_other_errors_stay_json(self):
+        for kind in ("no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out"):
+            with self.subTest(kind):
+                reply = {"error": {"type": kind, "message": "Google has no flights from EZE to BOS on 2026-12-10",
+                                   "param": "date", "hint": "Try nearby dates"}}
+                printed = self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10")
+                self.assertEqual(printed, ["Google has no flights from EZE to BOS on 2026-12-10. Try nearby dates"])
+        failed = {"error": {"type": "google_timeout", "message": "Google did not answer"}}
+        printed = self.replied("search_flights", failed, "search", "EZE", "BOS", "2026-12-10")
+        self.assertEqual(json.loads("\n".join(printed)), failed)
+
+    def test_nothing_found_on_dates_is_one_line_plus_the_dates_it_could_not_load(self):
+        # The note a live sweep with no fares returns, as measured on 2026-12-09
+        note = ("Every page loaded and none had fares for these dates, so no seller was searched live: search_flights "
+                "on a date asks every seller")
+        reply = {"currency": "USD", "count": 0, "dates": [], "note": note, "sellers": "all", "all_sellers_in": 0,
+                 "cost": 0}
+        printed = self.replied("cheapest_dates", reply, "dates", "EZE", "BOS", "2026-12-10", "2026-12-20")
+        self.assertEqual(printed, ["No fares found for these dates"])
+        reply = dict(reply, missing_dates=["2026-12-11"], note="Some sellers did not answer")
+        printed = self.replied("cheapest_dates", reply, "dates", "EZE", "BOS", "2026-12-10", "2026-12-20")
+        self.assertEqual(printed, ["No fares found for these dates", "Unknown, their page failed to load: 2026-12-11"])
+
+    def test_nothing_found_on_airports_is_one_line(self):
+        self.assertEqual(self.terminal("airports", "zzzzqq").splitlines(), ["No airport matches 'zzzzqq'"])
+
+    def test_dates_text_one_numbered_row_per_date_with_the_live_seller_and_link(self):
+        reply = {"currency": "USD", "count": 2, "sellers": "all", "all_sellers_in": 0, "cost": 1, "dates": [
+            {"date": "2027-03-02", "return": "2027-03-16", "price": 640.0, "seller": "Despegar",
+             "site": "www.despegar.com.ar", "link": "https://x.test/a"},
+            {"date": "2027-03-09", "return": "2027-03-25", "price": 655.0, "same_price_stays": [15, 16]}]}
+        printed = self.replied("cheapest_dates", reply, "dates", "EZE", "BOS", "2027-03-01", "2027-03-31", "--stay", "14")
+        self.assertEqual(printed, ["1  Tue 02 Mar → Tue 16 Mar  USD 640  Despegar (www.despegar.com.ar)  https://x.test/a",
+                                   "2  Tue 09 Mar → Thu 25 Mar  USD 655  same price at 15, 16 days",
+                                   "",
+                                   "2 dates · USD for 1 adult"])
+
+    def test_dates_text_stay_is_a_flag_with_one_length_or_a_range(self):
+        reply = {"currency": "USD", "count": 0, "dates": [], "sellers": "all", "all_sellers_in": 0, "cost": 0}
+        for stay, called in ((["--stay", "14-16"], (14, 16)), (["--stay", "14"], (14, None)), ([], (None, None))):
+            with self.subTest(stay), mock.patch.object(tools, "cheapest_dates", return_value=reply) as dates:
+                self.terminal("dates", "EZE", "BOS", "2027-03-01", "2027-03-31", *stay)
+                self.assertEqual((dates.call_args.kwargs["trip_days"], dates.call_args.kwargs["max_trip_days"]), called)
+        for wrong in (["14"], ["--stay", "16-14"], ["--stay", "two"]):
+            with self.subTest(wrong), self.assertRaises(SystemExit):
+                self.terminal("dates", "EZE", "BOS", "2027-03-01", "2027-03-31", *wrong)
+
+    def test_months_each_is_the_next_one_to_come_and_this_one_starts_today(self):
+        self.clock[0] = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+        for text, days in (("dec", ("2026-12-08", "2026-12-31")), ("MAR", ("2027-03-01", "2027-03-31")),
+                           ("Mar-Apr", ("2027-03-01", "2027-04-30")), ("dec-jan", ("2026-12-08", "2027-01-31")),
+                           ("nov-feb", ("2027-11-01", "2028-02-29")), ("2027-03-01", None), ("abc", None),
+                           ("mar-", None)):
+            with self.subTest(text):
+                self.assertEqual(__main__._months(text), days)
+
+    def test_month_search_sweeps_the_months_then_searches_the_cheapest_dates_in_turn(self):
+        sweep = {"currency": "USD", "count": 2, "sellers": "all", "all_sellers_in": 0, "cost": 2, "dates": [
+            {"date": "2027-03-02", "return": "2027-03-16", "price": 640.0},
+            {"date": "2027-03-09", "return": "2027-03-25", "price": 655.0}]}
+        later = dict(ONE_ROW, flights=[dict(ONE_ROW["flights"][0], price=655.0, out=dict(
+            ONE_ROW["flights"][0]["out"], route="EZE-SCL-BOS", depart="2027-03-09 05:50", arrive="2027-03-10 08:30",
+            hours=26.7, layovers=[{"airport": "SCL", "minutes": 600}]))])
+        with mock.patch.object(tools, "cheapest_dates", return_value=sweep) as dates, \
+                mock.patch.object(tools, "search_flights", side_effect=[ONE_ROW, later]) as flights:
+            printed = self.terminal("search", "EZE", "BOS", "mar", "--stay", "14-16", "--dates", "2").splitlines()
+        self.assertEqual(dates.call_args, mock.call("EZE", "BOS", "2027-03-01", "2027-03-31", trip_days=14,
+                                                    max_trip_days=16, limit=2))
+        self.assertEqual(flights.call_args_list, [mock.call("EZE", "BOS", "2027-03-02", "2027-03-16", limit=3),
+                                                  mock.call("EZE", "BOS", "2027-03-09", "2027-03-25", limit=3)])
+        self.assertEqual(printed[:3], ["Tue 02 Mar → Tue 16 Mar", "",
+                                       "1  USD 720  JetSMART  ·  Google Flights (the link lists where to buy)  ·  "
+                                       "bags not reported"])
+        self.assertEqual(printed[3], "   Out   Thu 10 Dec  05:50 EZE → 20:30 BOS     16h42  nonstop            JA709")
+        at = printed.index("Tue 09 Mar → Thu 25 Mar")
+        self.assertEqual(printed[at + 3], "   Out   Tue 09 Mar  05:50 EZE → 08:30 BOS +1  26h42  1 stop: SCL 10h00  JA709")
+        self.assertIn("1 option · USD for 1 adult", printed[at:])
+
+    def test_month_search_takes_no_return_and_the_month_flags_take_months(self):
+        for argv in (["mar", "2027-04-01"], ["2027-03-01", "--stay", "14"], ["2027-03-01", "--dates", "2"]):
+            with self.subTest(argv), self.assertRaises(SystemExit):
+                self.terminal("search", "EZE", "BOS", *argv)
+
+    def test_month_search_over_93_days_says_how_to_split_it(self):
+        printed = json.loads(self.terminal("search", "EZE", "BOS", "mar-jun"))
+        self.assertEqual(printed["error"]["hint"], "Split the range into searches of 93 dates or fewer")
+
+    def test_footer_meta_says_when_the_count_is_this_sessions_only_and_warns_on_stderr(self):
         self.serve(fake.Session())
         metasearch._spent.append(NOW - timedelta(seconds=250))
         printed = self.terminal("meta", "EZE", "MAD", "2027-04-14", "2027-04-28", "--limit", "1").rstrip().splitlines()
-        self.assertEqual(printed[-2], "Cost: 1 search; streak of 250 s, of a safe 240 s (this session only: the proxy "
+        self.assertEqual(printed[-1], "Cost: 1 search; streak of 250 s, of a safe 240 s (this session only: the proxy "
                                       "could not count the others)")
-        self.assertTrue(printed[-1].startswith("Warning: This session has searched the metasearch for 250 s in a row"))
+        self.assertNotIn("Warning", "\n".join(printed))
+        self.assertTrue(self.err.startswith("Warning: This session has searched the metasearch for 250 s in a row"))
+
+    def test_footer_counts_the_options_and_gives_the_reason_sellers_are_missing_once(self):
+        note = "Some sellers are unavailable, usually for hours, so a cheaper fare may be missing"
+        reply = dict(ONE_ROW, others=["980.00 | American | google.com | bags 1/0 | EZE-JFK"], others_total=4,
+                     note=note, sellers="some", all_sellers_in=None, cost=1)
+        printed = self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10")
+        self.assertEqual(printed[-3:], ["", "5 options · USD for 1 adult", note])
+        self.assertNotIn("Some sellers only", "\n".join(printed))
+        self.assertNotIn("Cost", "\n".join(printed))
+
+    def test_footer_some_sellers_without_a_reason_still_say_a_fare_may_be_missing(self):
+        reply = dict(ONE_ROW, sellers="some", all_sellers_in=140, cost=0)
+        printed = self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10")
+        self.assertEqual(printed[-2:], ["1 option · USD for 1 adult",
+                                        "Some sellers only, so a cheaper fare may be missing: every seller is back in 140 s"])
 
 
 FLOWN_4C = fake.itinerary([fake.segment([fake.flight("IB6800", "EZE", "MAD", "2027-04-14 10:00", "2027-04-15 02:00",
