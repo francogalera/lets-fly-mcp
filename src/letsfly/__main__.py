@@ -137,19 +137,23 @@ BAGS = {0: "no", 1: "yes", None: "not reported"}
 
 
 def _flights(out, widths=None, show=0):
-    """Each option as a numbered block whose legs, and those of its other times, line up in columns; then the next
-    show cheapest itineraries the same way under a title, and one line about the rest."""
-    blocks = _blocks(out, show)
+    """Each option as a numbered block whose legs, and those of its other times, line up in columns; then the show
+    cheapest of the other itineraries the same way, each group under a title, and one line about the rest."""
+    blocks, others = _blocks(out, show), out.get("others_total", 0)
     widths = widths or _widths([line for _, items in blocks for line in items if isinstance(line, list)])
+    if others:
+        yield "Top pick" + "s" * (out["count"] > 1)
     for n, (row, items) in enumerate(blocks, 1):
         if n == out["count"] + 1:
-            yield "More flights, cheapest first:"
-        yield f"{n}  " + "  ·  ".join(_heading(row, out["currency"]))
+            yield "Other flights"
+        # meta's rows are not picks, and an outbound's price is not the trip's
+        cheapest = n == 1 and "others_total" in out and out["count"] + others > 1 and not row.get("price_estimated")
+        yield f"{n}  " + "  ·  ".join(_heading(row, out["currency"], cheapest))
         yield from (f"   {_pad(line, widths) if isinstance(line, list) else line}" for line in items)
         yield ""
-    rest = out.get("others_total", 0) - (len(blocks) - out["count"])
+    rest = others - (len(blocks) - out["count"])
     if rest > 0:
-        more = f"{rest} more flight{'s' * (rest > 1)}"
+        more = f"{rest} other flight{'s' * (rest > 1)}"
         cheapest = out["others"][0].get("price") if not show and out.get("others") else None
         if show:
             yield f"{more}: a higher --limit shows them"
@@ -184,8 +188,13 @@ def _items(row):
     return items
 
 
-def _heading(row, currency):
+def _heading(row, currency, cheapest=False):
+    """An option's first line; next to its price, why it is a pick."""
     price = f"{currency} {row['price']:.0f}" if row["price"] is not None else "price unknown"
+    if cheapest and row["price"] is not None:
+        price += " (cheapest)"
+    elif row.get("adds"):
+        price += f" (adds {', '.join(name.replace('carry_on', 'carry-on').replace('_', ' ') for name in row['adds'])})"
     if row.get("seller"):
         seller = f"{row['seller']} ({row['site']})" if row.get("site") else row["seller"]
     else:
@@ -197,8 +206,6 @@ def _heading(row, currency):
         held = f"carry-on {BAGS.get(bags['carry_on'], bags['carry_on'])}, checked {BAGS.get(bags['checked'], bags['checked'])}"
     notes = ["separate tickets"] * bool(row.get("self_transfer")) + ["outbound price only"] * bool(
         row.get("price_estimated")) + ["price maybe another seller's"] * bool(row.get("price_other_seller"))
-    if row.get("adds"):
-        notes.append("adds " + ", ".join(name.replace("carry_on", "carry-on").replace("_", " ") for name in row["adds"]))
     return [f"{price}  {row['airlines']}", seller, held, *notes]
 
 
