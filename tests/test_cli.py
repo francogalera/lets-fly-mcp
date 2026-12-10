@@ -7,9 +7,9 @@ from datetime import date, timedelta
 
 from letsfly import cli
 
-# The 15 commands of the launcher, by hand: one it runs and the help does not know would never run
-COMMANDS = ("search", "dates", "airports", "meta", "audit", "mcp", "links", "update", "rollback", "stop", "build",
-            "image", "images", "test", "selftest")
+# The 16 commands of the launcher, by hand: one it runs and the help does not know would never run
+COMMANDS = ("search", "dates", "airports", "meta", "audit", "mcp", "links", "update", "rollback", "uninstall", "stop",
+            "build", "image", "images", "test", "selftest")
 
 
 class Tty(io.StringIO):
@@ -45,8 +45,8 @@ class Cli(unittest.TestCase):
         self.assertIn("https://github.com/francogalera/lets-fly-mcp/issues", text)
 
     def test_help_of_every_command_is_help_and_nothing_else(self):
-        # bin/flights sends update and rollback to bin/release.py, help included
-        for name in set(COMMANDS) - {"update", "rollback"}:
+        # bin/flights sends these to bin/release.py, help included
+        for name in set(COMMANDS) - {"update", "rollback", "uninstall"}:
             for flag in ("-h", "--help"):
                 with self.subTest(name, flag=flag):
                     code, out, err = ask(name, flag)

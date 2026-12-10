@@ -20,7 +20,8 @@ GROUPS = (
         ("airports QUERY", "airports by code, city or name"),
         ("stop", "stop the container the searches share, which stops by itself after 15 minutes without one"),
         ("update [--from PATH]", "install the latest release, or a checkout to try it"),
-        ("rollback", "back to the previous version, without building"))),
+        ("rollback", "back to the previous version, without building"),
+        ("uninstall", "take flights off this machine, with all it installed and saved"))),
     ("started for you", (
         ("mcp", "the MCP server over stdio, which your agent starts"),
         ("links", "the link server, which runs as a service of the user"))),
@@ -189,8 +190,8 @@ def _parser():
                         ("build", "Rebuilds both images after changing src/ or docker/."),
                         ("image", "Prints the tag of the core image."), ("images", "Prints the tags of both images.")):
         command(name, about)
-    # bin/flights sends these two to bin/release.py: here they are only names to suggest
-    for name in ("update", "rollback"):
+    # bin/flights sends these to bin/release.py: here they are only names to suggest
+    for name in ("update", "rollback", "uninstall"):
         command(name, None)
     return cli, sub.choices
 

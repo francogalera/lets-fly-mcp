@@ -57,6 +57,11 @@ class Machine:
         self.download, self.release, self.pull_fails, self.pulled = None, None, set(), set()
         # The containers of the installed copy's shared session, and the id of its core while no search holds it
         self.shared, self.idle = [], True
+        # How many looks the shared session lasts once ended; the pid behind each other session; the names an image has
+        # besides its tag; whether a client cannot be taken out
+        self.lasts, self.agents, self.names, self.client_fails = 0, [], {}, False
+        # The shared session is a checkout's
+        self.elsewhere = False
 
     def current(self):
         path = os.path.join(self.root, "current")
@@ -109,13 +114,34 @@ class Machine:
         elif name == "flights" and args[1] == "images":
             with open(os.path.join(os.path.dirname(os.path.dirname(args[0])), "tags"), encoding="utf-8") as f:
                 out = f.read()
+        elif name == "docker" and args[1:3] == ["ps", "-aq"]:
+            out = "\n".join(f"container-{pid}" for pid in self.agents)
+        elif name == "docker" and args[1] == "ps" and "label=flights.pid" in args:
+            out = "\n".join([f"{pid} " for pid in self.agents] + [f"{os.getpid()} /a copy" for _ in self.shared])
         elif name == "docker" and args[1] == "ps":
-            assert args[3:5] == ["--filter", f"label=flights.home={self.root}/current"], args
+            assert args[3:5] in (["--filter", f"label=flights.home={self.root}/current"],
+                                 ["--filter", "label=flights.home"]), args
+            if not self.idle and self.lasts:
+                self.lasts -= 1
+                self.shared = self.shared if self.lasts else []
+            if self.elsewhere and args[4] != "label=flights.home":
+                return subprocess.CompletedProcess(args, 0, "", "")
             out = "\n".join(self.shared[:1] if "label=flights.key" in args else self.shared)
         elif name == "docker" and args[1] == "kill":
             self.log.append(("kill", args[2:], self.current()))
             if self.idle:
                 self.shared = []
+        elif name == "docker" and args[1] in ("rm", "network"):
+            self.log.append((f"docker {args[1]}", args[2:]))
+        elif name == "docker" and args[1:3] == ["image", "ls"] and "--no-trunc" in args:
+            out = "\n".join(f"id-{tag} {name}" for tag in sorted(self.images) for name in (tag, *self.names.get(tag, ())))
+        elif name == "docker" and args[1:4] == ["image", "rm", "-f"]:
+            tag = args[4][len("id-"):]
+            self.log.append(("rm", args[3:]))
+            if tag in self.in_use:
+                code, err = 1, "conflict: cannot be forced"
+            else:
+                self.images.discard(tag)
         elif name == "docker" and args[1:3] == ["image", "ls"]:
             out = "\n".join(sorted(self.images))
         elif name == "docker" and args[1:3] == ["image", "rm"]:
@@ -127,6 +153,9 @@ class Machine:
         elif name == "docker" and args[1:3] == ["image", "inspect"]:
             code = int(not set(args[3:]) <= self.images)
             err = "No such image" if code else ""
+        elif args[2:3] and args[2].endswith("install_clients.py") and args[4:] == ["remove"]:
+            self.log.append(("remove clients", self.current()))
+            code = int(self.client_fails)
         elif args[2:3] and args[2].endswith("install_clients.py"):
             self.log.append(("setup", self.current()))
             code = int(self.setup_fails)
@@ -462,3 +491,132 @@ class ReleaseTest(unittest.TestCase):
         self.release.update("/checkout")
         self.update(B)
         self.assertEqual(self.links(), ("releases/bbbbbbbbbbbb", "releases/aaaaaaaaaaaa"))
+
+    def installed(self):
+        """Two versions, and what the searches left in both state folders."""
+        for commit in (A, B):
+            self.update(commit)
+        self.state = [os.path.join(self.home, *folder, "flights") for folder in ((".local", "state"), ("xdg",))]
+        for folder in self.state:
+            os.makedirs(os.path.join(folder, "links"))
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": os.path.join(self.home, "xdg")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.machine.log.clear()
+
+    def uninstall(self):
+        with mock.patch.object(sys, "argv", ["release.py", "uninstall"]):
+            self.release.main()
+        return sys.stdout.getvalue()
+
+    def gone(self):
+        return [not os.path.lexists(path) for path in (self.release.COMMAND, self.root, *self.state)]
+
+    def kept(self, says):
+        """uninstall stops, says why, and takes nothing out."""
+        with self.assertRaises(SystemExit) as stop:
+            self.uninstall()
+        self.assertIn(says, str(stop.exception))
+        self.assertEqual(self.gone(), [False] * 4)
+        self.assertEqual(self.links(), ("releases/bbbbbbbbbbbb", "releases/aaaaaaaaaaaa"))
+        self.assertEqual(self.steps("rm"), [])
+
+    def test_uninstall_release_takes_out_everything_and_lists_it(self):
+        self.installed()
+        self.machine.names = {"lets-fly-core:a": ["ghcr.io/francogalera/lets-fly-core:<none>"]}
+        said = self.uninstall()
+        self.assertEqual((self.gone(), self.machine.images), ([True] * 4, set()))
+        # The clients first: while one of them stays, so does the program it starts
+        self.assertEqual([step[0] for step in self.machine.log], ["docker network", "remove clients", "rm", "rm", "rm"])
+        for path in (self.release.COMMAND, self.root, *self.state, "lets-fly-core:a, ghcr.io/francogalera/lets-fly-core",
+                     "lets-fly-core:b", "lets-fly-proxy:1"):
+            self.assertIn(path, said)
+
+    def test_uninstall_release_with_an_agents_session_open_takes_nothing_out(self):
+        self.installed()
+        self.machine.agents, self.machine.shared = [os.getpid(), os.getpid()], ["core", "proxy"]
+        self.kept("1 agent session is open")
+        self.assertEqual(self.machine.log, [])
+
+    def test_uninstall_release_with_a_search_running_takes_nothing_out(self):
+        self.installed()
+        self.machine.shared, self.machine.idle = ["core", "proxy"], False
+        with mock.patch.object(self.release.time, "sleep"), \
+                mock.patch.object(self.release.time, "monotonic", side_effect=range(100)):
+            self.kept("a search is running in a terminal")
+        self.assertEqual(self.steps("remove clients"), [])
+
+    def test_uninstall_release_waits_for_a_terminal_session_used_seconds_ago(self):
+        self.installed()
+        self.machine.shared, self.machine.idle, self.machine.lasts = ["core", "proxy"], False, 4
+        self.machine.elsewhere = True
+        with mock.patch.object(self.release.time, "sleep"):
+            self.uninstall()
+        self.assertEqual(self.gone(), [True] * 4)
+
+    def test_uninstall_release_takes_out_what_a_dead_session_left(self):
+        self.installed()
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        self.machine.agents = [dead.pid]
+        self.uninstall()
+        self.assertEqual(self.gone(), [True] * 4)
+        self.assertEqual(self.steps("docker rm"), [("docker rm", ["-f", f"container-{dead.pid}"])])
+
+    def test_uninstall_release_stops_at_a_client_it_cannot_take_out(self):
+        self.installed()
+        self.machine.client_fails = True
+        self.kept("run flights uninstall again")
+
+    def test_uninstall_release_says_which_image_it_could_not_take_out(self):
+        self.installed()
+        self.machine.in_use = {"lets-fly-core:b"}
+        with self.assertRaises(SystemExit) as stop:
+            self.uninstall()
+        self.assertIn("except what it says it kept", str(stop.exception))
+        self.assertIn("lets-fly-core:b kept: conflict: cannot be forced", sys.stdout.getvalue())
+        self.assertEqual((self.gone(), self.machine.images), ([True] * 4, {"lets-fly-core:b"}))
+
+    def test_uninstall_release_of_a_version_it_cannot_remove_leaves_a_command_that_can_try_again(self):
+        self.installed()
+        real = self.release.shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if os.path.realpath(path).endswith("aaaaaaaaaaaa"):
+                raise PermissionError(13, "Permission denied", path)
+            real(path, *args, **kwargs)
+        with mock.patch.object(self.release.shutil, "rmtree", rmtree), self.assertRaises(SystemExit) as stop:
+            self.uninstall()
+        self.assertIn("except what it says it kept", str(stop.exception))
+        self.assertIn("aaaaaaaaaaaa kept: ", sys.stdout.getvalue())
+        self.assertEqual(os.path.realpath(self.release.COMMAND),
+                         os.path.realpath(os.path.join(self.root, "releases", "bbbbbbbbbbbb", "bin", "flights")))
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "releases", "bbbbbbbbbbbb")))
+        self.uninstall()
+        self.assertEqual(self.gone(), [True] * 4)
+
+    def test_uninstall_release_half_gone_can_run_again(self):
+        self.installed()
+        os.remove(self.release.CURRENT)
+        self.uninstall()
+        self.assertEqual(self.gone()[1:], [True] * 3)
+
+    def test_uninstall_release_leaves_a_command_that_is_not_its_own(self):
+        self.installed()
+        os.remove(self.release.COMMAND)
+        os.symlink("/usr/bin/true", self.release.COMMAND)
+        self.uninstall()
+        self.assertEqual(self.gone(), [False, True, True, True])
+
+    def test_uninstall_release_with_nothing_installed_says_so(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.uninstall()
+        self.assertIn("flights is not installed", str(stop.exception))
+        self.assertEqual(self.machine.log, [])
+
+    def test_uninstall_release_piped_to_python_has_no_clients_script_beside_it(self):
+        self.installed()
+        with mock.patch.object(sys, "argv", ["-", "uninstall"]), self.assertRaises(SystemExit) as stop:
+            self.release.main()
+        self.assertIn("run flights uninstall", str(stop.exception))
+        self.assertEqual((self.gone(), self.machine.log), ([False] * 4, []))

@@ -15,8 +15,8 @@ while [ -L "$self" ]; do
 done
 HERE="$(cd "$(dirname "$self")/.." && pwd)"
 if [ "${1:-}" = help ] && [ $# -gt 1 ]; then set -- "$2" --help; fi
-# Before the tags: a version too damaged to hash can still be replaced or left
-case "${1:-}" in update | rollback) exec python3 -I "$HERE/bin/release.py" "$@" ;; esac
+# Before the tags: a version too damaged to hash can still be replaced, left or taken out
+case "${1:-}" in update | rollback | uninstall) exec python3 -I "$HERE/bin/release.py" "$@" ;; esac
 if [ "${1:-}" = --version ]; then
   here=$(cd "$HERE" && pwd -P)
   case "$here" in
