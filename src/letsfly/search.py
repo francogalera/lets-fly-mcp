@@ -292,7 +292,7 @@ class _Health:
 
 def dates(search, days, stays=(None,)):
     """Cheapest price per departure day and stay (None: one way), one page each: ([(day, return day or None, price)],
-    days with a page that failed)."""
+    days with no price and a page that failed, how many have a price and a page that failed)."""
     if len(days) > MAX_DATES:
         raise models.ValidationError(
             f"The range has {len(days)} dates and the limit is {MAX_DATES}: each date costs a whole Google page",
@@ -377,4 +377,6 @@ def _collect(outcomes, total, skipped, what="dates"):
         raise (SearchUnreadable if blocked else SearchError)(
             f"No price for any of the {total} {what}, and {len(failed)} of the {len(attempted)} tried did not load: "
             f"the {loaded} that loaded are too few to say there are no flights. Why: {why}")
-    return results, sorted({day.day for day in outcomes if day.failure})
+    # Every day with a failure: one skipped was not attempted, and is as unknown
+    priced, unread = {day for day, _, _ in results}, {day.day for day in outcomes if day.failure}
+    return results, sorted(unread - priced), len(unread & priced)

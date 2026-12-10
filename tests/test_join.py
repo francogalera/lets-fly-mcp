@@ -237,6 +237,23 @@ class Joined(Base):
                                         {"date": "2027-03-01", "return": "2027-03-09", "price": 90,
                                          "same_price_stays": [9]}])
 
+    def test_dates_with_one_stay_that_loaded_are_not_missing(self):
+        def fetch(url):
+            out, back = sorted(days(url))
+            if out == "2027-03-02" or back == "2027-03-08":
+                raise TimeoutError("simulated")
+            return page([row([leg("AR1400", "AEP", "MDZ", f"{out} 08:00", f"{out} 09:50", "Aerolíneas")], 100, 110)])
+        client.fetch = fetch
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03", trip_days=7, max_trip_days=8, currency="ARS")
+        self.assertEqual(([r["date"] for r in out["dates"]], out["missing_dates"]),
+                         (["2027-03-01", "2027-03-03"], ["2027-03-02"]))
+        self.assertTrue(out["note"].startswith("Some stays failed to load on 1 date. "), out["note"])
+
+    def test_dates_skipped_after_blocked_pages_are_missing_too(self):
+        outcomes = [search._Day("2027-03-01", price=("2027-03-01", None, 100)), search._Day("2027-03-02"),
+                    search._Day("2027-03-03", attempted=False, failure="skipped after repeated blocked pages")]
+        self.assertEqual(search._collect(outcomes, 3, 1)[1:], (["2027-03-03"], 0))
+
     def test_dates_sweep_every_stay_of_a_range(self):
         prices = {("2027-03-01", "2027-03-08"): 100, ("2027-03-01", "2027-03-09"): 95,
                   ("2027-03-02", "2027-03-09"): 120, ("2027-03-02", "2027-03-10"): None,
@@ -252,11 +269,11 @@ class Joined(Base):
                              prices[pair], 110)])
         client.fetch = fetch
         query, sweep_days, stays = params.date_search("AEP", "MDZ", "2027-03-01", "2027-03-03", 7, 1, "ANY", "USD", 8)
-        rows, missing = search.dates(query, sweep_days, stays)
+        rows, missing, partial = search.dates(query, sweep_days, stays)
         self.assertEqual(sorted(asked), sorted(prices))
         self.assertEqual(sorted(rows), [("2027-03-01", "2027-03-08", 100), ("2027-03-01", "2027-03-09", 95),
                                         ("2027-03-02", "2027-03-09", 120)])
-        self.assertEqual(missing, ["2027-03-02", "2027-03-03"])
+        self.assertEqual((missing, partial), (["2027-03-03"], 1))
 
 
     def two_cheaper_metasearch_fares(self):

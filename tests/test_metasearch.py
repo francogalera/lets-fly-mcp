@@ -991,7 +991,28 @@ class Terminal(Base):
         self.assertEqual(printed, ["No fares found for these dates"])
         reply = dict(reply, missing_dates=["2026-12-11"], note="Some sellers did not answer")
         printed = self.replied("cheapest_dates", reply, "dates", "EZE", "BOS", "2026-12-10", "2026-12-20")
-        self.assertEqual(printed, ["No fares found for these dates", "Unknown, their page failed to load: 2026-12-11"])
+        self.assertEqual(printed, ["No fares found for these dates",
+                                   "Couldn't check 1 date: 11 Dec"])
+
+    def test_dates_not_checked_take_one_line(self):
+        reply = {"currency": "USD", "count": 1, "sellers": "all", "all_sellers_in": 0, "cost": 0,
+                 "dates": [{"date": "2027-02-03", "price": 640.0}]}
+        for missing, line in (
+                (["2027-02-01"], "Couldn't check 1 date: 01 Feb"),
+                (["2027-02-01", "2027-02-02", "2027-02-04", "2027-02-27", "2027-02-28", "2027-03-01"],
+                 "Couldn't check 6 dates: 01-02, 04, 27-28 Feb, 01 Mar"),
+                ([f"2027-02-{day:02d}" for day in range(1, 28, 2)],
+                 "Couldn't check 14 dates")):
+            with self.subTest(line):
+                printed = self.replied("cheapest_dates", dict(reply, missing_dates=missing), "dates", "EZE", "BOS",
+                                       "2027-02-01", "2027-03-31")
+                self.assertEqual(printed[-2:], ["1 date · USD for 1 adult", line])
+
+    def test_a_note_leaves_room_for_when_every_seller_is_back(self):
+        reply = {"currency": "USD", "count": 1, "sellers": "some", "all_sellers_in": 140, "cost": 0, "note": "A note",
+                 "dates": [{"date": "2027-02-03", "price": 640.0}]}
+        printed = self.replied("cheapest_dates", reply, "dates", "EZE", "BOS", "2027-02-01", "2027-03-31")
+        self.assertEqual(printed[-2:], ["A note", "Some sellers only: every seller is back in 140 s"])
 
     def test_nothing_found_on_airports_is_one_line(self):
         self.assertEqual(self.terminal("airports", "zzzzqq").splitlines(), ["No airport matches 'zzzzqq'"])
@@ -1175,7 +1196,7 @@ class Terminal(Base):
         self.assertTrue(self.err.startswith("Warning: This session has searched the metasearch for 250 s in a row"))
 
     def test_footer_counts_the_options_shown_and_gives_the_reason_sellers_are_missing_once(self):
-        note = "Some sellers are unavailable, usually for hours, so a cheaper fare may be missing"
+        note = "Some sellers are unavailable, usually for hours"
         reply = dict(ONE_ROW, others=[OTHER], others_total=4,
                      note=note, sellers="some", all_sellers_in=None, cost=1)
         printed = self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10")
@@ -1185,11 +1206,11 @@ class Terminal(Base):
         self.assertNotIn("Some sellers only", "\n".join(printed))
         self.assertNotIn("Cost", "\n".join(printed))
 
-    def test_footer_some_sellers_without_a_reason_still_say_a_fare_may_be_missing(self):
+    def test_footer_some_sellers_without_a_reason_still_say_so(self):
         reply = dict(ONE_ROW, sellers="some", all_sellers_in=140, cost=0)
         printed = self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10")
         self.assertEqual(printed[-2:], ["1 option · USD for 1 adult",
-                                        "Some sellers only, so a cheaper fare may be missing: every seller is back in 140 s"])
+                                        "Some sellers only: every seller is back in 140 s"])
 
 
 FLOWN_4C = fake.itinerary([fake.segment([fake.flight("IB6800", "EZE", "MAD", "2027-04-14 10:00", "2027-04-15 02:00",
