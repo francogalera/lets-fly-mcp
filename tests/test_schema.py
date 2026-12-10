@@ -138,6 +138,20 @@ class OutputSchema(unittest.TestCase):
                 with self.subTest(f"{tool} {error!r}"):
                     self.fits(tool, {"error": errors.payload(error)})
 
+    def test_exit_code_of_every_kind(self):
+        """A new kind fails here until someone says what the terminal exits with."""
+        sources = [f"{source}{what}" for source in ("google", "metasearch")
+                   for what in ("", "_timeout", "_connection", "_certificate", "_http", "_page")]
+        codes = {0: ["no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out"],
+                 1: ["internal", "unknown_tool", "metasearch_blocked", "metasearch_challenge", *sources],
+                 2: ["invalid_arguments", "invalid_input", "invalid_request", "unknown_airport", "city_code",
+                     "google_rejected"]}
+        self.assertEqual({kind for listed in codes.values() for kind in listed}, set(typing.get_args(errors.Kind)))
+        for code, listed in codes.items():
+            for kind in listed:
+                with self.subTest(kind):
+                    self.assertEqual(errors.exit_code({"error": {"type": kind, "message": "m"}}), code)
+
     def test_codeshares_fit_even_with_flights_empty(self):
         partner = row([leg("BA175", "LHR", "JFK", "2026-12-10 09:35", "2026-12-10 12:35", "British Airways",
                            sold_as=("AA6936",))], 1010, 480)

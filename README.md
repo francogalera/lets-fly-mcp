@@ -22,11 +22,12 @@ Or search from any terminal:
     flights airports QUERY                                        airports by code, city or name
     flights update                                                install the latest release (see Update)
     flights rollback                                              back to the previous version
-    flights --help                                                every command
+    flights --version                                             the version installed
+    flights --help                                                every command; flights help COMMAND for one
 
 To find the cheapest time to travel, give months instead of a date: `flights search LHR JFK mar-apr --stay 14-21` checks every day from March 1 to April 30 for trips of 14 to 21 days and shows you the flights on the 3 cheapest dates. Add `--dates 5` to see 5 dates, use `--stay 14` for exactly 14 days, or leave out `--stay` for one-way flights. You always get the next months to come: a month that has passed means next year's, and the current month starts today.
 
-Each search command takes `--json`, which prints what the agent gets.
+Each search command takes `--json`, which prints what the agent gets. In a script, a search exits with 0 when it got an answer, even if the answer is that there are no flights, with 1 when a source failed, and with 2 when the request has to change. Errors go to stderr, or inside the reply with `--json`.
 
 ## Tools
 

@@ -1,0 +1,2 @@
+# GitHub writes the release's tag in the launcher of the tar that flights update downloads
+bin/flights export-subst
