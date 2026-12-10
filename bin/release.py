@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """flights update, rollback and uninstall. Each version lives apart from any checkout, in ~/.local/share/flights/releases/<id>,
 with the symlinks current and previous. update installs the latest release with the images it published, also where
-nothing is installed yet: the release carries this file, and the README's install pipes it to python3. --from and
-install build a checkout. Python 3.9, as macOS ships it, and the standard library only.
-Usage: release.py update [--from PATH] | rollback | uninstall | install PATH"""
+nothing is installed yet: the release carries this file, and the README's install pipes it to python3. --from builds
+a checkout. Python 3.9, as macOS ships it, and the standard library only.
+Usage: release.py update [--from PATH] | rollback | uninstall"""
 import argparse
 import json
 import os
@@ -217,7 +217,7 @@ def prune():
             print(f"flights: kept {tag}: {r.stderr.strip()}", flush=True)
 
 
-def update(source=None, trial=False):
+def update(source=None):
     need("docker", "tar", "curl" if source is None else "git")
     os.makedirs(RELEASES, exist_ok=True)
     folder = tempfile.mkdtemp(prefix=".new-", dir=RELEASES)
@@ -238,7 +238,7 @@ def update(source=None, trial=False):
             print(f"flights: building {version}", flush=True)
             if subprocess.run([os.path.join(folder, "bin", "flights"), "build"]).returncode:
                 sys.exit("flights: the build failed; nothing changed")
-        place(folder, version, trial)
+        place(folder, version, trial=source is not None)
         switch(version)
         retire()
         activate()
@@ -375,14 +375,13 @@ def main():
     sub.add_parser("uninstall", help="remove flights from this machine", description="Removes flights from this machine "
                    "and from the apps that use it, with everything it saved. It does not ask first, and links in old "
                    "answers stop working.")
-    sub.add_parser("install", help="install a checkout as a stable version, as install.sh does").add_argument("source")
     args = cli.parse_args()
     if args.command == "uninstall":
         return uninstall()
     if args.command == "rollback":
         rollback()
     else:
-        update(args.source, trial=args.command == "update" and args.source is not None)
+        update(args.source)
         warn_path()
     previous = target(PREVIOUS)
     print(f"flights: on {os.path.basename(target(CURRENT))}, "
