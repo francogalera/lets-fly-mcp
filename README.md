@@ -20,6 +20,7 @@ Or search from any terminal:
     flights search ORIGIN DESTINATION MONTHS [--stay DAYS]        every date of the whole months (mar, mar-apr); --stay 14 or 14-21 for round trips
     flights dates ORIGIN DESTINATION START END [--stay DAYS]      lowest price per departure date; --stay 14 or 14-21 for round trips
     flights airports QUERY                                        airports by code, city or name
+    flights stop                                                  stop the container the searches share (see Security)
     flights update                                                install the latest release (see Update)
     flights rollback                                              back to the previous version
     flights --version                                             the version installed
@@ -45,12 +46,14 @@ Results carry short links, `http://127.0.0.1:18375/<id>`, because the agent some
 
 ## Security
 
-Each session gets its own internal network, a second one through which only its proxy goes out, and two read-only, unprivileged containers:
+Each agent session gets its own internal network, a second one through which only its proxy goes out, and two read-only, unprivileged containers. The terminal's commands share one such set:
 
 - **Core**: letsfly, the MCP server and the terminal commands, with no network of its own and nothing mounted.
 - **Proxy**: the only way out. It lets HTTPS through only to the allowed hosts and logs every attempt. Its one mount is a read-only file where the host logs each metasearch search, block and query (time, egress IP, session), so every session on this machine shares one budget per IP. It learns that IP from the metasearch's edge, with a request that spends no search and is logged like the rest.
 
 The proxy exits once the core is gone, so a client that kills `flights mcp` (Claude Code allows half a second) leaves no containers or networks behind.
+
+Terminal containers stay up for 15 minutes after your last command, so the next one starts faster; to stop them sooner, run `flights stop`.
 
 ## Update
 
@@ -62,7 +65,7 @@ The proxy exits once the core is gone, so a client that kills `flights mcp` (Cla
 
 Conventions:
 
-- **Secure by default**: each run is a read-only, unprivileged container with nothing mounted that reaches only the sites it reads; every other attempt is blocked and logged. No API keys, no accounts.
+- **Secure by default**: everything runs in a read-only, unprivileged container with nothing mounted that reaches only the sites it reads; every other attempt is blocked and logged. No API keys, no accounts.
 - **Developer happiness**: tools read like the question, answers need no docs.
 - **Convention over configuration**: no config files or env vars; defaults decide.
 - **One way to do it**: no abstractions just in case.
@@ -78,7 +81,7 @@ Commands:
     flights meta ORIGIN DESTINATION DATE [RETURN]  the metasearch alone for one trip (spends 1 search)
     flights update --from PATH                     build and install a checkout to try it
     flights build                                  rebuild both images after changing the code
-    flights test                                   offline tests inside the image, the launcher on bash 3.2, --from with git
+    flights test                                   offline tests inside the image, the launcher on bash 3.2, the shared container, --from with git
     flights selftest [--no-filters]                live check: searches, filters, MCP and its schemas, network blocking, cleanup; spends about 10 metasearch searches, 7 without the filters
     flights audit [filters]                        live data checks against Google: pair prices, dates, a burst, the filters
     flights image                                  tag of the core image, which follows its code

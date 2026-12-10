@@ -1,11 +1,15 @@
 """The metasearch on answers written by hand: the search flow and its stop rule, the decoder, blocks, the cache and
 the budget and the proxy's shared count, the dates over GraphQL, and the two tools."""
 import contextlib
+import fcntl
 import io
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unicodedata
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -13,7 +17,7 @@ from unittest import mock
 
 import fake_metasearch as fake
 from fake_pages import page
-from letsfly import __main__, client, metasearch, models, tools
+from letsfly import __main__, client, links, metasearch, models, shared, tools
 
 NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
 TRIP = [("EZE", "MAD", "2027-04-14"), ("MAD", "EZE", "2027-04-28")]
@@ -319,6 +323,91 @@ class PageQuery(Base):
                 with self.assertRaises(error):
                     metasearch.search(TRIP, 1, "ECONOMY")
                 self.assertEqual(self.paths(), ["/graphql-cdn"])
+
+
+class SharedCache(Base):
+    """The commands that share a container: each one is a process, so it starts with nothing in memory."""
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.results = os.path.join(folder.name, "results")
+        for patch in (mock.patch.object(shared, "ON", True), mock.patch.object(metasearch, "RESULTS", self.results),
+                      mock.patch.object(shared, "SEARCH", os.path.join(folder.name, "search"))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def command(self, *args, **kwargs):
+        metasearch._cache.clear()
+        return metasearch.search(*(args or (TRIP, 1, "ECONOMY")), **kwargs)
+
+    def searches(self):
+        return self.paths().count("/flights/search")
+
+    def test_shared_cache_answers_the_next_command_whole_and_for_free(self):
+        self.serve(fake.Session(graph={"statsLast90": [{"created": "2026-11-01", "avg_price": 900.5}]}))
+        first, _ = self.command(TRIP, 1, "ECONOMY", round_trip=True)
+        again, cost = self.command(TRIP, 1, "ECONOMY", round_trip=True)
+        self.assertEqual((cost, self.searches(), self.paths().count("/graphql-cdn")), (0, 1, 1))
+        self.assertEqual(again["offers"], first["offers"])
+        self.assertEqual(len(again["offers"]), 3)
+        self.assertEqual([list(day) for day in again["history"]], [["2026-11-01", 900.5]])
+        self.assertEqual({k: again[k] for k in ("matrix", "complete", "names")},
+                         {k: first[k] for k in ("matrix", "complete", "names")})
+
+    def test_shared_cache_keeps_each_trip_cabin_and_number_of_adults_apart(self):
+        for args in ((TRIP, 1, "ECONOMY"), (TRIP, 2, "ECONOMY"), (TRIP, 1, "BUSINESS"), (TRIP[:1], 1, "ECONOMY")):
+            self.assertEqual(self.command(*args)[1], 1)
+        self.assertEqual(self.searches(), 4)
+
+    def test_shared_cache_ends_after_15_minutes(self):
+        self.command()
+        self.clock[0] = NOW + timedelta(minutes=14, seconds=59)
+        self.assertEqual(self.command()[1], 0)
+        self.clock[0] = NOW + timedelta(minutes=15)
+        self.assertEqual(self.command()[1], 1)
+
+    def test_shared_cache_drops_the_files_of_old_searches(self):
+        self.command()
+        old = os.path.join(self.results, os.listdir(self.results)[0])
+        os.utime(old, (time.time() - 901, time.time() - 901))
+        self.command(TRIP, 2, "ECONOMY")
+        self.assertEqual(len(os.listdir(self.results)), 1)
+        self.assertFalse(os.path.exists(old))
+
+    def test_shared_cache_prints_the_links_again_for_this_command_to_keep(self):
+        with mock.patch.object(links, "ON", True), contextlib.redirect_stderr(io.StringIO()):
+            self.command()
+        with mock.patch.object(links, "ON", True), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.command()
+        self.assertIn(f"LINK {links.key('https://seller.test/book')} https://seller.test/book\n", err.getvalue())
+
+    def test_shared_cache_keeps_no_empty_result(self):
+        self.serve(fake.Session(result=fake.EMPTY))
+        self.assertEqual((self.command()[1], self.command()[1]), (1, 1))
+
+    def test_shared_cache_that_cannot_be_written_only_costs_a_search(self):
+        with open(self.results, "w"):  # a file where the folder goes
+            pass
+        result, cost = self.command()
+        self.assertEqual((cost, len(result["offers"])), (1, 3))
+
+    def test_shared_cache_is_off_for_a_process_of_its_own(self):
+        with mock.patch.object(shared, "ON", False):
+            self.command()
+            self.assertEqual(self.command()[1], 1)
+        self.assertFalse(os.path.exists(self.results))
+
+    def test_shared_cache_waits_for_the_search_of_another_command(self):
+        with open(shared.SEARCH, "a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            waiting = threading.Thread(target=self.command)
+            waiting.start()
+            waiting.join(0.3)
+            self.assertEqual((waiting.is_alive(), self.searches()), (True, 0))
+        waiting.join(5)
+        self.assertEqual(self.searches(), 1)
 
 
 class GraphQL(Base):

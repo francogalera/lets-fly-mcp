@@ -4,10 +4,12 @@ import re
 import sys
 from datetime import date, datetime, timedelta
 
-from letsfly import audit, cli, errors, models, tools
+from letsfly import audit, cli, errors, models, shared, tools
 
 
 def main():
+    if shared.ON:
+        shared.enter()
     args = vars(cli.parse(sys.argv[1:]))
     if args["command"] == "audit":
         return audit.main(args["only"])

@@ -3,18 +3,22 @@ IP; polls, pulls and GraphQL are free. The host is named here and in bin/flights
 Flow, as the web runs it: the results page's query, search, meta every EVERY s until "final", one pull."""
 import base64
 import binascii
+import contextlib
+import hashlib
 import http.client
 import json
+import os
 import random
 import re
 import threading
 import time
 import unicodedata
 import urllib.parse
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from letsfly import airports, links, models
+from letsfly import airports, links, models, shared
 from letsfly.decode import _overnight
 from letsfly.errors import FlightsError
 from letsfly.models import Itinerary, Layover, Leg, ParseError
@@ -49,6 +53,8 @@ sleep = time.sleep
 _local = threading.local()
 _searching = threading.Lock()
 _cache: dict = {}
+# The same cache for the commands that share a container, a file per search
+RESULTS = "/tmp/flights-results"
 # Sellers and airlines write their own names, and the agent reads them as text and terminals print them
 NAME_MAX = 60
 _spent: list[datetime] = []
@@ -143,10 +149,10 @@ def search(legs, adults, cabin, round_trip=False, until_paused=False):
     for a go-ahead; the cache still answers."""
     k = (key(legs), adults, cabin)
     vars(_local).pop("spend", None)
-    with _searching:
-        hit = _cache.get(k)
-        if hit and models.now() - hit[0] < CACHE_FOR:
-            return hit[1], 0
+    with _searching, shared.one_at_a_time():
+        kept = _recall(k)
+        if kept:
+            return kept, 0
         if until_paused and (pause := paused()) != 0:  # under the lock, so a parallel call sees this one's spend
             raise Paused(pause)
         history = _page(legs, round_trip)
@@ -169,15 +175,51 @@ def search(legs, adults, cabin, round_trip=False, until_paused=False):
                 if (_get(f"/flights/pull/{sid}/meta", {"rand": random.random()}) or {}).get("version") == "final":
                     final = True
                     break
-            body = unpack(_get(f"/flights/rpull/{sid}", {"v": "final"}))
+            packed = _get(f"/flights/rpull/{sid}", {"v": "final"})
+            result = _result(packed, final, history)
         finally:
             note.join()
             _local.spend = (noted[0] if noted else None, at)
-        result = {"offers": offers(body), "matrix": body.get("matrix") or [], "complete": final, "history": history,
-                  "names": (body.get("dictionary") or {}).get("airline") or {}}
         if result["offers"]:
-            _cache[k] = (models.now(), result)
+            _remember(k, result, packed)
         return result, 1
+
+
+def _result(packed, final, history):
+    body = unpack(packed)
+    return {"offers": offers(body), "matrix": body.get("matrix") or [], "complete": final, "history": history,
+            "names": (body.get("dictionary") or {}).get("airline") or {}}
+
+
+def _recall(k):
+    """The result of the same search in the last CACHE_FOR, or None."""
+    if k not in _cache and shared.ON:
+        with contextlib.suppress(OSError), open(_file(k), "rb") as f:
+            at, packed, final, history = json.loads(zlib.decompress(f.read()))
+            # Read from the reply, its links are printed again, so this command's recorder keeps them too
+            _cache[k] = datetime.fromisoformat(at), _result(packed, final, history)
+    at, result = _cache.get(k, (None, None))
+    return result if result and models.now() - at < CACHE_FOR else None
+
+
+def _remember(k, result, packed):
+    _cache[k] = (models.now(), result)
+    if not shared.ON:
+        return
+    data = json.dumps([models.now().isoformat(), packed, result["complete"], result["history"]]).encode()
+    # A full /tmp only costs the next command a search
+    with contextlib.suppress(OSError):
+        os.makedirs(RESULTS, exist_ok=True)
+        for old in os.scandir(RESULTS):
+            if time.time() - old.stat().st_mtime > CACHE_FOR.total_seconds():
+                os.remove(old)
+        with open(f"{_file(k)}.tmp", "wb") as f:
+            f.write(zlib.compress(data, 1))
+        os.replace(f"{_file(k)}.tmp", _file(k))
+
+
+def _file(k):
+    return os.path.join(RESULTS, hashlib.sha256(repr(k).encode()).hexdigest())
 
 
 def _page(legs, round_trip):

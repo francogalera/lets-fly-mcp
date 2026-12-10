@@ -6,9 +6,9 @@ import unittest
 
 from letsfly import cli
 
-# The 14 commands of the launcher, by hand: one it runs and the help does not know would never run
-COMMANDS = ("search", "dates", "airports", "meta", "audit", "mcp", "links", "update", "rollback", "build", "image",
-            "images", "test", "selftest")
+# The 15 commands of the launcher, by hand: one it runs and the help does not know would never run
+COMMANDS = ("search", "dates", "airports", "meta", "audit", "mcp", "links", "update", "rollback", "stop", "build",
+            "image", "images", "test", "selftest")
 
 
 def ask(*argv):

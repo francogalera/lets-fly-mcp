@@ -18,6 +18,7 @@ GROUPS = (
         ("search ORIGIN DESTINATION MONTHS [--stay DAYS]", "flights on the cheapest dates of whole months (mar, mar-apr)"),
         ("dates ORIGIN DESTINATION START END [--stay DAYS]", "lowest price per departure date"),
         ("airports QUERY", "airports by code, city or name"),
+        ("stop", "stop the container the searches share, which stops by itself after 15 minutes without one"),
         ("update [--from PATH]", "install the latest release, or a checkout to try it"),
         ("rollback", "back to the previous version, without building"))),
     ("started for you", (
@@ -133,7 +134,9 @@ def _parser():
         "--no-filters", action="store_true", help="without the checks that Google honors the filters")
     command("test", "Offline tests in the image, the launcher on bash 3.2, --from with git. Any other argument goes to "
             "unittest.", "-k test_help")
-    for name, about in (("mcp", "The MCP server over stdio, which your agent starts."),
+    for name, about in (("stop", "Stops the container the searches share, and any search in it. It stops by itself after 15 "
+                                 "minutes without one; the agent's are left alone."),
+                        ("mcp", "The MCP server over stdio, which your agent starts."),
                         ("links", "The link server, which runs as a service of the user."),
                         ("build", "Rebuilds both images after changing src/ or docker/."),
                         ("image", "Prints the tag of the core image."), ("images", "Prints the tags of both images.")):
