@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zlib
 
 REPO = "https://github.com/francogalera/lets-fly-mcp"
@@ -172,6 +173,21 @@ def switch(version):
         os.remove(PREVIOUS)
 
 
+def retire():
+    """The shared container of the version left behind ends once its commands do: now, if there are none, so that prune
+    finds its image free."""
+    def ours(*filters):
+        listed = subprocess.run(["docker", "ps", "-q", "--filter", f"label=flights.home={CURRENT}", *filters],
+                                capture_output=True, text=True)
+        return listed.stdout.split()
+    cores = ours("--filter", "label=flights.key")
+    if cores:
+        subprocess.run(["docker", "kill", "-s", "TERM", *cores], capture_output=True, text=True)
+        deadline = time.monotonic() + 5
+        while ours() and time.monotonic() < deadline:
+            time.sleep(0.2)
+
+
 def activate():
     """Run from the version just switched to, whose setup knows what it needs."""
     os.makedirs(os.path.dirname(COMMAND), exist_ok=True)
@@ -222,6 +238,7 @@ def update(source=None, trial=False):
                 sys.exit("flights: the build failed; nothing changed")
         place(folder, version, trial)
         switch(version)
+        retire()
         activate()
         prune()
     finally:
@@ -242,6 +259,7 @@ def rollback():
                  f"to build them, run: {build}")
     link(back, CURRENT)
     link(here, PREVIOUS)
+    retire()
     activate()
 
 

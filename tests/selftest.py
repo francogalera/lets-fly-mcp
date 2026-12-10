@@ -120,6 +120,44 @@ class Mcp:
         self.call("notifications/initialized", notify=True)
 
 
+def shared_pid():
+    """The process that holds up the container this copy's terminal commands share, or None when there is none."""
+    home = os.path.dirname(os.path.dirname(LAUNCHER))
+    found = subprocess.run(["docker", "ps", "--filter", f"label=flights.home={home}", "--filter", "label=flights.key",
+                            "--format", '{{.Label "flights.pid"}}'], capture_output=True, text=True).stdout.split()
+    return int(found[-1]) if found else None
+
+
+def terminal():
+    """A search twice, on the container the commands share: one spend, the same isolation as the MCP's, and flights stop
+    ends it."""
+    replies = []
+    for name in ("terminal search", "terminal search, again"):
+        r = subprocess.run([LAUNCHER, "search", *ROUTE, DATE, "--json"], capture_output=True, text=True, timeout=180)
+        try:
+            replies.append(json.loads(r.stdout))
+            flights = [f for f in replies[-1].get("flights", []) if f.get("price")]
+            check(name, bool(flights), f"{len(flights)} flights, from USD {min(f['price'] for f in flights):.0f}"
+                  if flights else problem(replies[-1]))
+        except ValueError:
+            check(name, False, (r.stderr or r.stdout).strip()[-200:])
+    first, again = [*replies, {}, {}][:2]
+    if first.get("sellers") == "all":
+        check("terminal: the same search again costs nothing", again.get("cost") == 0, f"cost {again.get('cost')}")
+    else:
+        print("  skip terminal: the same search again, this IP had some sellers only", flush=True)
+    if FILTERS:
+        google_honors_filters()
+    pid = shared_pid()
+    check("terminal: its commands share a container", pid is not None)
+    if pid is None:
+        return
+    pids.append(pid)
+    isolation("terminal", pid)
+    subprocess.run([LAUNCHER, "stop"], capture_output=True, text=True, timeout=60)
+    check("terminal: flights stop leaves no containers or networks", not leftovers(pid))
+
+
 def live_filters(mcp, schema):
     """Filters against Google: the page without them leaves Copa out of EZE-MIA, so its rows prove the code got there."""
     def search(**arguments):
@@ -193,7 +231,6 @@ def live_sellers(mcp, schema, trip, first):
 def google_honors_filters():
     """Runs inside the core because over the MCP search._keep hides a field Google stopped honoring."""
     audit = subprocess.Popen([LAUNCHER, "audit", "filters"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    pids.append(audit.pid)
     out, err = audit.communicate(timeout=180)
     lines = [found for found in map(re.compile(r"  (ok  |FAIL) ([^:]+): (.*)").fullmatch, out.splitlines()) if found]
     for found in lines:
@@ -269,7 +306,17 @@ for ip in {ips!r}:
     return r.stdout.split() if r.returncode == 0 else None
 
 
-def probe_mounts(pid):
+def isolation(whose, pid):
+    verdict = probe_network(pid)
+    check(f"{whose} network: google passes, example.com 403, no direct connection, no DNS, no UDP 53",
+          verdict == "200 403 no network no dns no udp53", verdict or "could not find the session network")
+    reach = probe_outside(pid)
+    check(f"{whose} network: containers outside the session cannot reach the proxy",
+          bool(reach) and reach[1::2] == ["unreachable"] * (len(reach) // 2), " ".join(reach or ["no proxy found"]))
+    probe_mounts(whose, pid)
+
+
+def probe_mounts(whose, pid):
     """The session's containers, by role: the core mounts nothing, the proxy only the budget file, read-only."""
     ids = subprocess.run(["docker", "ps", "-q", "--filter", f"label=flights.pid={pid}"],
                          capture_output=True, text=True).stdout.split()
@@ -277,8 +324,8 @@ def probe_mounts(pid):
     found = json.loads(out or "[]")
     roles = {c["Config"]["Labels"].get("flights.role", "core"): c["Mounts"] for c in found}
     core, proxy = roles.get("core"), roles.get("proxy")
-    check("network: the core has no mounts", core == [], "no core container" if core is None else json.dumps(core))
-    check("network: the proxy mounts only the budget file, read-only",
+    check(f"{whose} network: the core has no mounts", core == [], "no core container" if core is None else json.dumps(core))
+    check(f"{whose} network: the proxy mounts only the budget file, read-only",
           proxy is not None and len(proxy) == 1 and proxy[0].get("Type") == "bind"
           and proxy[0].get("Source") in {BUDGET, os.path.realpath(BUDGET)}
           and proxy[0].get("Destination") == "/budget.log" and proxy[0].get("RW") is False,
@@ -289,19 +336,7 @@ def main():
     print(f"flights selftest: {IMAGE}, {ROUTE[0]}-{ROUTE[1]} {DATE}{'' if FILTERS else ', without the filter checks'}")
     log_start = os.path.getsize(LOG) if os.path.exists(LOG) else 0
 
-    cli = subprocess.Popen([LAUNCHER, "search", *ROUTE, DATE, "--json"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    pids.append(cli.pid)
-    out, err = cli.communicate(timeout=180)
-    try:
-        flights = [f for f in json.loads(out).get("flights", []) if f.get("price")]
-        check("terminal search", bool(flights), f"{len(flights)} flights, from USD {min(f['price'] for f in flights):.0f}"
-              if flights else "no results")
-    except ValueError:
-        check("terminal search", False, (err or out).strip()[-200:])
-    check("the terminal leaves no containers or networks", not leftovers(cli.pid))
-    if FILTERS:
-        google_honors_filters()
+    terminal()
 
     mcp = Mcp()
     try:
@@ -334,13 +369,7 @@ def main():
               else problem(data))
         fits("cheapest_dates", schemas.get("cheapest_dates"), res)
         live_sellers(mcp, schemas.get("search_flights"), trip, first)
-        verdict = probe_network(mcp.p.pid)
-        check("network: google passes, example.com 403, no direct connection, no DNS, no UDP 53",
-              verdict == "200 403 no network no dns no udp53", verdict or "could not find the session network")
-        reach = probe_outside(mcp.p.pid)
-        check("network: containers outside the session cannot reach the proxy",
-              bool(reach) and reach[1::2] == ["unreachable"] * (len(reach) // 2), " ".join(reach or ["no proxy found"]))
-        probe_mounts(mcp.p.pid)
+        isolation("MCP", mcp.p.pid)
     except Exception as e:  # noqa: BLE001
         check("MCP", False, f"{type(e).__name__}: {e}")
     mcp.p.stdin.close()

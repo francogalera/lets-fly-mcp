@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# flights: letsfly's terminal commands and MCP server, each run in its own sandbox in Docker.
+# flights: letsfly's terminal commands, which share a sandbox in Docker, and MCP server, with one per session.
 # Commands, security and links: README.md.
 set -euo pipefail
 
@@ -27,10 +27,12 @@ if [ "${1:-}" = --version ]; then
   esac
   exit
 fi
-# Help and mistyped commands end here, before Docker: 10 is cli.py's GO_ON
-rc=0
-python3 -I "$HERE/src/letsfly/cli.py" "$@" || rc=$?
-[ "$rc" = 10 ] || exit "$rc"
+# Help and mistyped commands end here, before Docker: 10 is cli.py's GO_ON. _shared is this script's own (open_shared)
+if [ "${1:-}" != _shared ]; then
+  rc=0
+  python3 -I "$HERE/src/letsfly/cli.py" "$@" || rc=$?
+  [ "$rc" = 10 ] || exit "$rc"
+fi
 if command -v sha256sum >/dev/null; then SHA=(sha256sum); else SHA=(shasum -a 256); fi
 # Tags follow the content: if something changed and was not rebuilt, startup says so
 IMAGE="lets-fly-core:$(cd "$HERE" && find src/letsfly docker -type f ! -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z |
@@ -44,6 +46,10 @@ ERRORS="${XDG_STATE_HOME:-$HOME/.local/state}/flights/errors.log"
 LINKS="$HOME/.local/state/flights/links"
 BUDGET="$HOME/.local/state/flights/metasearch-budget.log"
 SESSION="flights-$$-$RANDOM"
+# Names the code a shared session runs. This file too, as the image's tag leaves it out
+KEY=$({ echo "$IMAGE"; cat "$HERE/bin/flights"; } | "${SHA[@]}" | cut -c1-12)
+IDLE=900
+LABELS=(--label "flights.pid=$$")
 PROXY=http://proxy:3128
 # bash as macOS ships it, for the tests
 BASH32=bash@sha256:b6252c62fc86114f93f02104a486c71e6569371d95950ea7479a2ffd6b47f16a
@@ -125,7 +131,7 @@ budget_file() {
 
 start_proxy() {
   budget_file
-  docker run -d --rm --init --pull never --name "$SESSION-proxy" --label "flights.pid=$$" --label flights.role=proxy \
+  docker run -d --rm --init --pull never --name "$SESSION-proxy" "${LABELS[@]}" --label flights.role=proxy \
     --network "$SESSION-out" --cap-drop=ALL --security-opt=no-new-privileges --read-only --memory=128m --pids-limit=64 \
     --mount "type=bind,src=$BUDGET,dst=/budget.log,readonly" \
     "$PROXY_IMAGE" 3128 "$ALLOW" "$SESSION" "$METASEARCH" >/dev/null
@@ -134,29 +140,113 @@ start_proxy() {
   watcher=$!
 }
 
-# $1: mcp or cli. The rest is the command inside the container. Called with &, and exec makes $! docker itself,
+# $1: mcp or shared. The rest is the command inside the container. Called with &, and exec makes $! docker itself,
 # which passes a signal on to the core
 run_core() {
-  local mode="$1" opts=() record=("$LINKS" "$COMMAND-$$")
+  local opts=(-i)
+  [ "$1" = mcp ] || opts=(-d -e FLIGHTS_SHARED=1 --label "flights.key=$KEY")
   shift
-  if [ "$mode" = mcp ]; then
-    opts=(-i)
-  else
-    # The MCP client keeps the core's stderr in its log; a terminal would show a failed source as raw JSON
-    record+=("$ERRORS")
-    if [ -t 1 ]; then
-      opts=(-e "COLUMNS=$(tput cols 2>/dev/null || echo 120)")
-    fi
-  fi
-  exec docker run --rm --init --pull never ${opts[@]+"${opts[@]}"} --name "$SESSION-core" --label "flights.pid=$$" \
+  exec docker run --rm --init --pull never "${opts[@]}" --name "$SESSION-core" "${LABELS[@]}" \
     --network "$SESSION" -e "HTTPS_PROXY=$PROXY" -e "https_proxy=$PROXY" -e "HTTP_PROXY=$PROXY" -e "http_proxy=$PROXY" \
     -e FLIGHTS_LINKS=1 --read-only --tmpfs /tmp:size=64m --cap-drop=ALL --security-opt=no-new-privileges \
     --memory=512m --pids-limit=128 \
-    "$IMAGE" "$@" 2> >(python3 -I "$HERE/src/letsfly/links.py" record "${record[@]}")
+    "$IMAGE" "$@" 2> >(python3 -I "$HERE/src/letsfly/links.py" record "$LINKS" "$COMMAND-$$")
+}
+
+# The rest of flights _shared, once commands can run in it: says the session's name and waits for the core to end
+hold_shared() {
+  trap '' PIPE
+  echo "$SESSION" 2>/dev/null || true
+  exec >/dev/null 2>&1
+  docker wait "$SESSION-core" &
+  child=$!
+  wait "$child" || true
+  exit
+}
+
+# Sets SESSION to the newest session this copy's commands share, if it can take one more. The touch puts its end off
+# (shared.py), so it does not come between here and the command. One that fails is left to end by itself: it may be busy
+find_shared() {
+  local running
+  running=$(docker ps --filter "label=flights.home=$HERE" --format '{{.Names}} {{.Label "flights.key"}}')
+  SESSION=$(sed -n "/-core $KEY\$/{s///p;q;}" <<< "$running")
+  [ -n "$SESSION" ] && grep -q "^$SESSION-proxy" <<< "$running" && docker exec "$SESSION-core" \
+    sh -c 'touch /tmp/flights-commands && [ ! -s /tmp/flights-commands ]' >/dev/null 2>&1
+}
+
+# Sessions of this copy that run other code end once their commands do
+retire() {
+  docker ps --filter "label=flights.home=$HERE" --format '{{.Names}} {{.Label "flights.key"}}' |
+    while read -r name key; do
+      case "$key" in '' | "$KEY") ;; *) docker kill -s TERM "$name" >/dev/null 2>&1 || true ;; esac
+    done
+}
+
+# Ends the session this copy's commands share, whatever runs in it
+stop() {
+  local ids
+  sweep
+  ids=$(docker ps -aq --filter "label=flights.home=$HERE")
+  [ -n "$ids" ] || { echo "flights: nothing to stop"; return; }
+  docker rm -f $ids >/dev/null 2>&1 || true
+  # The script that opened it removes its networks, a moment later
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    [ -n "$(docker network ls -q --filter "label=flights.home=$HERE")" ] || break
+    sleep 0.2
+  done
+  echo "flights: stopped"
+}
+
+# One command at a time opens it. The lock is fd 9's, so it lasts until this script closes it; macOS has no flock
+open_shared() {
+  mkdir -p "$(dirname "$BUDGET")"
+  exec 9>> "$(dirname "$BUDGET")/shared.lock"
+  python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' </dev/null
+  if ! find_shared; then
+    retire
+    # In a process group of its own, as in detach: the session outlives this command and its terminal
+    read -r SESSION < <(set -m; "$HERE/bin/flights" _shared </dev/null 9>&- &)
+  fi
+  exec 9>&-
+  [ -n "$SESSION" ]
+}
+
+# $1 and on: the command. Its stdin is fd 4, which never ends: inside, shared.py ends the command if docker exec dies
+exec_shared() {
+  local opts=()
+  [ ! -t 1 ] || opts=(-e "COLUMNS=$(tput cols 2>/dev/null || echo 120)")
+  # An MCP client keeps the core's stderr in its log; a terminal would show a failed source as raw JSON
+  exec docker exec -i ${opts[@]+"${opts[@]}"} "$SESSION-core" python -I -m letsfly "$@" <&4 \
+    2> >(python3 -I "$HERE/src/letsfly/links.py" record "$LINKS" "$COMMAND-$$" "$ERRORS")
+}
+
+run_shared() {
+  local rc fifo
+  fifo=$(mktemp -d)
+  mkfifo "$fifo/stdin"
+  exec 4<> "$fifo/stdin"
+  rm -r "$fifo"
+  for _ in 1 2 3; do
+    find_shared || open_shared || exit 1
+    exec_shared "$@" &
+    child=$!
+    trap 'kill -TERM "$child" 2>/dev/null || true; exit 130' TERM INT HUP
+    rc=0
+    wait "$child" || rc=$?
+    # shared.py's ENDING: the core was about to end and ran nothing
+    [ "$rc" = 75 ] || break
+  done
+  # A command exits with 0, 1 or 2: any other code is docker's, as 137 when it is killed
+  if [ "$rc" -gt 2 ] || { [ "$rc" != 0 ] && [ -z "$(docker ps -q --filter "name=^$SESSION-core\$")" ]; }; then
+    echo "flights: the command was cut short; run it again" >&2
+    rc=1
+  fi
+  exit "$rc"
 }
 
 case "$1" in
-  build) build; exit ;;
+  build) build; retire; exit ;;
+  stop) stop; exit ;;
   links) exec python3 -I "$HERE/src/letsfly/links.py" serve "$LINKS" ;;
   image) echo "$IMAGE"; exit ;;
   images) printf '%s\n' "$IMAGE" "$PROXY_IMAGE"; exit ;;
@@ -165,18 +255,26 @@ case "$1" in
     shift
     "$HERE/tests/bash32.sh" "$IMAGE" "$BASH32"
     python3 -I "$HERE/tests/host_export.py" "$HERE/bin/release.py"
+    python3 -I "$HERE/tests/host_shared.py" "$HERE"
     exec "$HERE/tests/run.sh" "$IMAGE" "$@"
     ;;
 esac
 
 COMMAND=$1
-python3 -I "$HERE/src/letsfly/links.py" ensure </dev/null || true
-sweep
+if [ "$1" != _shared ]; then
+  python3 -I "$HERE/src/letsfly/links.py" ensure </dev/null || true
+  sweep
+fi
+case "$1" in
+  mcp) ;;
+  _shared) LABELS+=(--label "flights.home=$HERE") ;;
+  *) run_shared "$@" ;;
+esac
 watcher=
 trap cleanup EXIT
-docker network create --internal --label "flights.pid=$$" "$SESSION" >/dev/null
+docker network create --internal "${LABELS[@]}" "$SESSION" >/dev/null
 # The proxy's way out, shared with no other container, so nothing outside the session reaches its port
-docker network create --label "flights.pid=$$" "$SESSION-out" >/dev/null
+docker network create "${LABELS[@]}" "$SESSION-out" >/dev/null
 
 # The core starts first and the proxy comes up meanwhile. docker runs in the background so that a signal reaches
 # this script (on_signal). The MCP needs its stdin, passed through fd 3
@@ -184,7 +282,7 @@ if [ "$1" = mcp ]; then
   exec 3<&0
   run_core mcp python -I -m letsfly.tools <&3 &
 else
-  run_core cli python -I -m letsfly "$@" &
+  run_core shared python -I -m letsfly.shared "$IDLE" >/dev/null &
 fi
 child=$!
 trap on_signal TERM INT HUP
@@ -195,6 +293,7 @@ if ! start_proxy; then
 fi
 rc=0
 wait "$child" || rc=$?
+if [ "$1" = _shared ] && [ "$rc" = 0 ]; then hold_shared; fi
 # 125 is a docker error before the core starts, almost always a missing image
 [ "$rc" != 125 ] || echo "flights: if the image $IMAGE is missing, run: flights build" >&2
 exit "$rc"

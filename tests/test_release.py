@@ -55,6 +55,8 @@ class Machine:
         self.build_fails = self.setup_fails = self.no_launcher = False
         self.updater = self.update_runs = True
         self.download, self.release, self.pull_fails, self.pulled = None, None, set(), set()
+        # The containers of the installed copy's shared session, and the id of its core while no search holds it
+        self.shared, self.idle = [], True
 
     def current(self):
         path = os.path.join(self.root, "current")
@@ -107,6 +109,13 @@ class Machine:
         elif name == "flights" and args[1] == "images":
             with open(os.path.join(os.path.dirname(os.path.dirname(args[0])), "tags"), encoding="utf-8") as f:
                 out = f.read()
+        elif name == "docker" and args[1] == "ps":
+            assert args[3:5] == ["--filter", f"label=flights.home={self.root}/current"], args
+            out = "\n".join(self.shared[:1] if "label=flights.key" in args else self.shared)
+        elif name == "docker" and args[1] == "kill":
+            self.log.append(("kill", args[2:], self.current()))
+            if self.idle:
+                self.shared = []
         elif name == "docker" and args[1:3] == ["image", "ls"]:
             out = "\n".join(sorted(self.images))
         elif name == "docker" and args[1:3] == ["image", "rm"]:
@@ -193,6 +202,34 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(os.readlink(os.path.join(self.home, ".local", "bin", "flights")),
                          os.path.join(self.root, "current", "bin", "flights"))
         self.assertTrue(os.path.exists(os.path.join(self.root, "releases", "bbbbbbbbbbbb", "tags")))
+
+    def test_retire_ends_the_old_version_s_shared_container_on_update_and_rollback(self):
+        self.update(A)
+        self.assertEqual(self.steps("kill"), [])
+        for move, to in ((lambda: self.update(B), "bbbbbbbbbbbb"), (self.release.rollback, "aaaaaaaaaaaa")):
+            with self.subTest(to):
+                self.machine.log.clear()
+                self.machine.shared = ["core", "proxy"]
+                move()
+                # After the switch: until then a command opens the old version's again
+                self.assertEqual(self.steps("kill"), [("kill", ["-s", "TERM", "core"], f"releases/{to}")])
+
+    def test_retire_frees_the_image_before_the_cleanup(self):
+        for commit in (A, B):
+            self.update(commit)
+        self.machine.shared = ["core", "proxy"]
+        self.update(C)
+        kinds = [step[0] for step in self.machine.log]
+        self.assertLess(kinds.index("kill"), len(kinds) - 1 - kinds[::-1].index("rm"))
+
+    def test_retire_goes_on_without_a_container_whose_search_is_running(self):
+        self.update(A)
+        self.machine.shared, self.machine.idle = ["core", "proxy"], False
+        with mock.patch.object(self.release.time, "sleep"), \
+                mock.patch.object(self.release.time, "monotonic", side_effect=range(100)):
+            self.update(B)
+        self.assertEqual(self.links(), ("releases/bbbbbbbbbbbb", "releases/aaaaaaaaaaaa"))
+        self.assertEqual(self.steps("setup")[-1], ("setup", "releases/bbbbbbbbbbbb"))
 
     def test_it_installs_the_release_commit_and_not_main(self):
         self.update(B)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs bin/flights under bash 3.2, as macOS ships it, with no sha256sum, a readlink without -f and docker stubbed:
-# the image tag must match the host's, and a search with no terminal must reach docker run.
+# the image tag must match the host's, and a search with no terminal must reach docker exec.
 #   tests/bash32.sh IMAGE BASH32_IMAGE
 set -euo pipefail
 if [ "${1:-}" != --inside ]; then
@@ -26,7 +26,12 @@ stub docker 'echo "$*" >> /tmp/docker.log
 case "$*" in
   "run -d "*) stat -c %a /tmp/.local/state/flights/metasearch-budget.log >> /tmp/budget-mode ;;
   "ps -a "*) echo "dead 99999999 proxy" ;;
-  "run --rm "*) exit "$(cat /tmp/core-exits 2>/dev/null || echo 0)" ;;
+  "exec flights-"*" sh -c "*) [ ! -e /tmp/ending ] ;;
+  "exec -i "*)
+    [ ! -e /tmp/slow ] || exec sleep 60
+    exit "$(cat /tmp/core-exits 2>/dev/null || echo 0)" ;;
+  "ps -q --filter name="*) [ -e /tmp/core-gone ] || echo core ;;
+  "ps --filter label=flights.home="*) cat /tmp/shared 2>/dev/null || true ;;
   "logs dead") printf "%s\\n" "2026-11-10T12:00:00Z ALLOW www.google.com:443 s" "LISTEN 3128" "BUDGET spend 1.2.3.4" ;;
 esac'
 # cli.py answers 10, which lets the command run, unless /tmp/cli-exits says otherwise
@@ -59,8 +64,10 @@ flights help update || fail "flights help update"
 XDG_STATE_HOME=/tmp/state flights search EZE GRU 2026-12-10 2> /tmp/err | cat ||
   fail "search exited $?: $(cat /tmp/err)"
 ! grep -q 'unbound variable' /tmp/err || fail "$(cat /tmp/err)"
-grep -q "^run --rm --init --pull never --name flights-.* $IMAGE python -I -m letsfly search EZE GRU 2026-12-10\$" \
-  /tmp/docker.log || fail "no docker run for the search: $(cat /tmp/docker.log)"
+grep -q "^run --rm --init --pull never -d .* --name flights-.* $IMAGE python -I -m letsfly.shared 900\$" \
+  /tmp/docker.log || fail "no shared core: $(cat /tmp/docker.log)"
+grep -q "^exec -i flights-[0-9]*-[0-9]*-core python -I -m letsfly search EZE GRU 2026-12-10\$" \
+  /tmp/docker.log || fail "the search did not run in it: $(cat /tmp/docker.log)"
 # The recorder reads the core's stderr from a process substitution, which can trail the search by a moment
 logged() {
   for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "$1" /tmp/python3.log 2>/dev/null && return; sleep 0.1; done
@@ -84,6 +91,45 @@ echo 2 > /tmp/core-exits
 flights search EZE GRU 2026-12-10 > /dev/null 2>&1 < /dev/null || rc=$?
 rm /tmp/core-exits
 [ "$rc" = 2 ] || fail "a search whose core exited 2 exited $rc"
+# A session that runs whole is used as it is, and one that runs other code is retired by a build
+key=$(sed -n 's/.* --label flights.key=\([0-9a-f]*\) .*/\1/p' /tmp/docker.log | tail -n 1)
+printf '%s\n' "flights-1-1-core $key" "flights-1-1-proxy " "flights-2-2-core 0ld" "flights-2-2-proxy " > /tmp/shared
+: > /tmp/docker.log
+flights airports london > /dev/null 2>&1 || fail "a command in a running session: $?"
+grep -q "^exec -i flights-1-1-core " /tmp/docker.log || fail "another session: $(cat /tmp/docker.log)"
+! grep -q "^run " /tmp/docker.log || fail "a session too many: $(cat /tmp/docker.log)"
+# One that is ending is replaced, with nothing said
+touch /tmp/ending
+: > /tmp/docker.log
+flights airports london > /dev/null 2> /tmp/err && [ ! -s /tmp/err ] || fail "a command in an ending session: $(cat /tmp/err)"
+grep -q "^run .* letsfly.shared 900\$" /tmp/docker.log && ! grep -q "^exec -i flights-1-1-core " /tmp/docker.log ||
+  fail "an ending session used: $(cat /tmp/docker.log)"
+! grep -q "^rm -f flights-1-1-core" /tmp/docker.log || fail "a session that may be busy removed: $(cat /tmp/docker.log)"
+rm /tmp/ending
+: > /tmp/docker.log
+flights build > /dev/null 2>&1 || fail "flights build"
+[ "$(grep '^kill ' /tmp/docker.log)" = "kill -s TERM flights-2-2-core" ] || fail "retired: $(cat /tmp/docker.log)"
+# Its core gone, the command says so and fails
+for exits in 137 128 1; do
+  echo "$exits" > /tmp/core-exits
+  [ "$exits" != 1 ] || touch /tmp/core-gone
+  rc=0
+  flights airports london > /dev/null 2> /tmp/err || rc=$?
+  [ "$rc" = 1 ] && grep -q "run it again" /tmp/err || fail "a command whose core went: $rc $(cat /tmp/err)"
+done
+rm /tmp/core-exits /tmp/core-gone
+# Stopped, a command ends its docker exec, whose end ends the search inside
+touch /tmp/slow
+flights airports london > /dev/null 2>&1 &
+search=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do pidof sleep > /dev/null && break; sleep 0.1; done
+pidof sleep > /dev/null || fail "no docker exec to stop"
+kill -TERM "$search"
+rc=0
+wait "$search" || rc=$?
+sleep 0.2
+[ "$rc" = 130 ] && ! pidof sleep > /dev/null || fail "a command stopped: $rc, docker exec $(pidof sleep)"
+rm /tmp/slow /tmp/shared
 # One folder for every checkout, which the one link server reads
 logged "^-I /tmp/r/src/letsfly/links.py record /tmp/.local/state/flights/links search-[0-9]* /tmp/state/flights/errors.log\$" ||
   fail "links recorded elsewhere: $(cat /tmp/python3.log)"
@@ -99,6 +145,10 @@ ln -s /tmp/r /tmp/current
 images=$(/tmp/current/bin/flights images) || fail "flights images"
 [ "$(echo "$images" | head -n 1)" = "$IMAGE" ] && echo "$images" | grep -q '^lets-fly-proxy:' ||
   fail "images printed: $images"
+# As release.py names it, to find the shared session of the version it leaves behind
+ln -s /tmp/current/bin/flights /tmp/installed
+/tmp/installed airports london > /dev/null 2>&1 || fail "installed, a command: $?"
+grep -q "^run .* --label flights.home=/tmp/current " /tmp/docker.log || fail "its home: $(grep '^run ' /tmp/docker.log)"
 /tmp/current/bin/flights update --from . || fail "flights update"
 /tmp/current/bin/flights rollback || fail "flights rollback"
 logged "^-I /tmp/current/bin/release.py update --from \.\$" || fail "no update: $(cat /tmp/python3.log)"
