@@ -4,11 +4,17 @@ An MCP server that lets your AI agent search flights, and a `flights` command th
 
 ![An MCP server for your agent in Claude Desktop, then flight search in the terminal](https://github.com/user-attachments/assets/19d72cf7-3349-45ba-b9f8-ff53cff19ce3)
 
-## Install
+## Setup
 
-    curl -fsSL https://github.com/francogalera/lets-fly-mcp/releases/latest/download/release.py | python3 -I - update
+- **Install**: you need Docker, curl and python3. Run:
 
-It needs Docker, curl and python3. It installs the latest release with its ready-made images, the `flights` command in `~/.local/bin`, the link server, Claude Code (the subagent and the `broad-search` skill), Claude Desktop and Codex when they are installed, and a plugin in the personal marketplace, from which ChatGPT Desktop installs it. A client that fails is skipped with a warning, and the next update tries again.
+      curl -fsSL https://github.com/francogalera/lets-fly-mcp/releases/latest/download/release.py | python3 -I - update
+
+  It installs the latest release with its ready-made images, the `flights` command in `~/.local/bin`, the link server, Claude Code (the subagent and the `broad-search` skill), Claude Desktop and Codex when they are installed, and a plugin in the personal marketplace, from which ChatGPT Desktop installs it. A client that fails is skipped with a warning, and the next update tries again.
+
+- **Update**: `flights update` installs the latest release in its own folder. It downloads the release's commit and pulls its two images from GitHub's container registry by the digests the release declares in `images.json`, so it runs the images that passed the release's checks and builds nothing. If anything does not match, nothing changes. Only the current and the previous version stay. `flights rollback` goes back to the previous version without building.
+
+- **Uninstall**: `flights uninstall` removes flights from your machine and from the apps that use it, then lists what it removed. It deletes everything without asking, and links in old answers stop working. Close any agent or search that is using flights first.
 
 ## Use
 
@@ -21,8 +27,9 @@ Or search from any terminal:
     flights dates ORIGIN DESTINATION START END [--stay DAYS]      lowest price per departure date; --stay 14 or 14-21 for round trips
     flights airports QUERY                                        airports by code, city or name
     flights stop                                                  stop the container the searches share (see Security)
-    flights update                                                install the latest release (see Update)
+    flights update                                                install the latest release (see Setup)
     flights rollback                                              back to the previous version
+    flights uninstall                                             remove flights from this machine (see Setup)
     flights --version                                             the version installed
     flights --help                                                every command; flights help COMMAND for one
 
@@ -55,12 +62,6 @@ The proxy exits once the core is gone, so a client that kills `flights mcp` (Cla
 
 Terminal containers stay up for 15 minutes after your last command, so the next one starts faster; to stop them sooner, run `flights stop`.
 
-## Update
-
-`flights update` installs the latest release in its own folder. It downloads the release's commit and pulls its two images from GitHub's container registry by the digests the release declares in `images.json`, so it runs the images that passed the release's checks and builds nothing. If anything does not match, nothing changes. Only the current and the previous version stay.
-
-`flights rollback` goes back to the previous version without building.
-
 ## Development
 
 Conventions:
@@ -80,7 +81,7 @@ Commands:
     flights links                                  the link server, which runs as a service of the user (see Links)
     flights meta ORIGIN DESTINATION DATE [RETURN]  the metasearch alone for one trip (spends 1 search)
     flights update --from PATH                     build and install a checkout to try it
-    flights build                                  rebuild both images after changing the code
+    flights build                                  rebuild both images after changing the code, or after an uninstall
     flights test                                   offline tests inside the image, the launcher on bash 3.2, the shared container, --from with git
     flights selftest [--no-filters]                live check: searches, filters, MCP and its schemas, network blocking, cleanup; spends about 10 metasearch searches, 7 without the filters
     flights audit [filters]                        live data checks against Google: pair prices, dates, a burst, the filters

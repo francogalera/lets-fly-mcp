@@ -1,12 +1,15 @@
 """Short links: the core hands out http://127.0.0.1:18375/<id>, the host appends each link to its session's file, and
 the link server redirects each id to its url."""
 import contextlib
+import fcntl
 import http.client
 import io
 import os
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -84,6 +87,35 @@ class Record(unittest.TestCase):
             links.record(io.StringIO(failed + failed), os.path.join(root, "x.tsv"), passthrough,
                          diagnostics=os.path.join(blocker, "errors.log"))
             self.assertEqual(passthrough.getvalue(), failed + failed)
+
+    def steps(self, lines):
+        """What the terminal gets and what the core hears back."""
+        terminal, ack = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as root:
+            links.record(io.StringIO(lines), os.path.join(root, "x.tsv"), terminal, ack=ack)
+        return terminal.getvalue(), ack.getvalue()
+
+    def test_progress_is_one_line_drawn_again_and_the_core_hears_when_it_is_gone(self):
+        self.assertEqual(self.steps("STEP 1 of 2\nSTEP 2 of 2\n"), ("\r\x1b[K1 of 2\r\x1b[K2 of 2", ""))
+        self.assertEqual(self.steps("STEP 1 of 2\nSTEP \n"), ("\r\x1b[K1 of 2\r\x1b[K", "\n"))
+
+    def test_progress_makes_room_for_any_other_line(self):
+        self.assertEqual(self.steps("STEP 1 of 2\nWarning: ask first\nagain\n"),
+                         ("\r\x1b[K1 of 2\r\x1b[KWarning: ask first\nagain\n", ""))
+
+    def test_progress_fits_one_row_of_the_terminal(self):
+        ours, its = os.openpty()
+        self.addCleanup(os.close, ours)
+        fcntl.ioctl(its, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 20, 0, 0))
+        with open(its, "w") as terminal, tempfile.TemporaryDirectory() as root:
+            links.record(io.StringIO(f"STEP {'x' * 50}\n"), os.path.join(root, "x.tsv"), terminal, ack=io.StringIO())
+            self.assertEqual(os.read(ours, 100), b"\r\x1b[K" + b"x" * 19)
+
+    def test_progress_goes_through_as_any_line_when_nobody_draws_it(self):
+        terminal = io.StringIO()
+        with tempfile.TemporaryDirectory() as root:
+            links.record(io.StringIO("STEP 1 of 2\n"), os.path.join(root, "x.tsv"), terminal)
+        self.assertEqual(terminal.getvalue(), "STEP 1 of 2\n")
 
     def test_a_session_without_links_leaves_no_file(self):
         with tempfile.TemporaryDirectory() as root:

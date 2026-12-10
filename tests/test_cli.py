@@ -3,17 +3,23 @@ import contextlib
 import io
 import re
 import unittest
+from datetime import date, timedelta
 
 from letsfly import cli
 
-# The 15 commands of the launcher, by hand: one it runs and the help does not know would never run
-COMMANDS = ("search", "dates", "airports", "meta", "audit", "mcp", "links", "update", "rollback", "stop", "build",
-            "image", "images", "test", "selftest")
+# The 16 commands of the launcher, by hand: one it runs and the help does not know would never run
+COMMANDS = ("search", "dates", "airports", "meta", "audit", "mcp", "links", "update", "rollback", "uninstall", "stop",
+            "build", "image", "images", "test", "selftest")
 
 
-def ask(*argv):
+class Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def ask(*argv, stderr=io.StringIO):
     """(exit code, stdout, stderr) of flights argv up to Docker."""
-    out, err = io.StringIO(), io.StringIO()
+    out, err = io.StringIO(), stderr()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
             code = cli.main(list(argv))
@@ -39,8 +45,8 @@ class Cli(unittest.TestCase):
         self.assertIn("https://github.com/francogalera/lets-fly-mcp/issues", text)
 
     def test_help_of_every_command_is_help_and_nothing_else(self):
-        # bin/flights sends update and rollback to bin/release.py, help included
-        for name in set(COMMANDS) - {"update", "rollback"}:
+        # bin/flights sends these to bin/release.py, help included
+        for name in set(COMMANDS) - {"update", "rollback", "uninstall"}:
             for flag in ("-h", "--help"):
                 with self.subTest(name, flag=flag):
                     code, out, err = ask(name, flag)
@@ -97,6 +103,56 @@ class Cli(unittest.TestCase):
                 code, out, err = ask(*argv)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn(says, err)
+
+    def test_first_line_names_the_search_in_a_terminal_and_nowhere_else(self):
+        for argv, line in (("search EZE mad 2027-03-01", "Searching EZE → MAD on 2027-03-01…"),
+                           ("search EZE MAD 2027-03-01 2027-03-15 --json",
+                            "Searching EZE → MAD on 2027-03-01, back on 2027-03-15…"),
+                           ("airports london", "Searching airports for london…"),
+                           ("meta EZE MAD 2027-03-01", "Searching EZE → MAD on 2027-03-01…")):
+            with self.subTest(argv):
+                self.assertEqual(ask(*argv.split(), stderr=Tty), (10, "", f"{line}\n"))
+                self.assertEqual(ask(*argv.split()), (10, "", ""))
+
+    def test_first_line_of_a_range_says_how_many_dates_it_is_after_and_the_stay(self):
+        for argv, line in (
+                ("search EZE MAD mar", "in Mar for the 3 cheapest dates to fly EZE → MAD one way"),
+                ("search EZE MAD mar-apr --stay 14 --dates 1",
+                 "from Mar to Apr for the cheapest date to fly EZE → MAD and stay 14 days"),
+                ("dates EZE MAD 2027-03-01 2027-03-31",
+                 "from 01 Mar to 31 Mar for the 10 cheapest dates to fly EZE → MAD one way"),
+                ("dates EZE MAD 2027-03-01 2027-03-31 --stay 14-21 --limit 5",
+                 "from 01 Mar to 31 Mar for the 5 cheapest dates to fly EZE → MAD and stay 14 to 21 days"),
+                ("dates EZE MAD 2027-03-01 2027-03-31 --limit 0", "from 01 Mar to 31 Mar to fly EZE → MAD one way"),
+                # Few enough to show them all
+                ("dates EZE MAD 2027-03-01 2027-03-02 --stay 1-1",
+                 "from 01 Mar to 02 Mar to fly EZE → MAD and stay 1 day")):
+            with self.subTest(argv):
+                self.assertEqual(ask(*argv.split(), stderr=Tty), (10, "", f"Checking every day {line}…\n"))
+                self.assertEqual(ask(*argv.split()), (10, "", ""))
+
+    def test_first_line_is_only_for_searches(self):
+        for argv in (["mcp"], ["build"], ["audit", "filters"], ["selftest"]):
+            with self.subTest(argv):
+                self.assertEqual(ask(*argv, stderr=Tty), (10, "", ""))
+
+    def test_first_line_of_a_reversed_range_is_in_order_after_a_notice_that_scripts_get_too(self):
+        today = date.today()
+        first, last, past = (today + timedelta(days=n) for n in (20, 60, -30))
+        # A range that starts in the past is searched from today
+        for end, start in ((first, first), (past, today), (f"{first.year}-{first.month}-{first.day}", first)):
+            argv = ["dates", "EZE", "MAD", str(last), str(end), "--json"]
+            notice = f"flights: START comes after END, so the range searched is {start} to {last}\n"
+            with self.subTest(end=end):
+                self.assertEqual(ask(*argv), (10, "", notice))
+                code, out, err = ask(*argv, stderr=Tty)
+                self.assertEqual((code, out), (10, ""))
+                self.assertRegex(err, f"^{notice}Checking every day from {start:%d} [A-Z][a-z]{{2}} to {last:%d} ")
+
+    def test_first_line_leaves_a_range_it_cannot_read_to_its_error(self):
+        for start, end in (("2027-03-01", "03/01/2027"), ("tomorrow", "2027-03-01"), ("2027-03-01", "2027-03-01")):
+            with self.subTest(start=start, end=end):
+                self.assertEqual(ask("dates", "EZE", "MAD", start, end), (10, "", ""))
 
 
 if __name__ == "__main__":

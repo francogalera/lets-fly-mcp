@@ -16,7 +16,7 @@ INSTRUCTIONS = (
     "cheapest option first (a nonstop or single ticket up to 10% dearer may lead, saying why), with its price, bags, "
     "route, times, where to buy and link.\n"
     "Each search asks every seller live: search_flights can take 30 s, cheapest_dates a minute. sellers some: say in "
-    "one line that these may not be the lowest fares."
+    "one line that some sellers are missing."
 )
 
 Airports = Annotated[str, "IATA code, or several separated by commas (EZE,AEP)"]
@@ -100,9 +100,9 @@ class PriceReference(TypedDict):
     history: Annotated[PriceHistory | None, "How lowest moved; null when there is none, as with over 1 adult or in first class"]
 
 
-SELLERS = ("all: fares from every seller. some: fares from some sellers only, so a cheaper fare may be missing; a search "
-           "before all_sellers_in returns the same sellers. Say in one line that these may not be the lowest fares, and "
-           "offer to search again later")
+SELLERS = ("all: fares from every seller. some: fares from some sellers only; a search before "
+           "all_sellers_in returns the same sellers. Say in one line that some sellers are missing, with the reason note "
+           "gives, and offer to search again later")
 
 
 DateRow = TypedDict("DateRow", {
@@ -120,8 +120,8 @@ class DatesResult(TypedDict):
     currency: Currency
     count: Annotated[int, "Rows in dates"]
     dates: Annotated[list[DateRow], "Cheapest first"]
-    missing_dates: NotRequired[Annotated[list[str], "Dates with a page that failed: unknown, not without flights"]]
-    note: NotRequired[Annotated[str, "Why fares may be missing: no page had fares, or some sellers did not answer"]]
+    missing_dates: NotRequired[Annotated[list[str], "Dates whose pages failed: unknown, not without flights"]]
+    note: NotRequired[Annotated[str, "Why fares are missing: no page had fares, some stays failed to load, or some sellers did not answer"]]
     sellers: Annotated[Literal["all", "some"], SELLERS]
     all_sellers_in: Annotated[int | None, "Seconds until a search sees every seller again: 0 with sellers all; null when unknown, and note says why"]
     cost: Annotated[int, "Live seller searches this call spent, shared by every session on this machine"]
@@ -235,7 +235,7 @@ class MetaFlightsResult(TypedDict):
     flights: Annotated[list[MetaFlight], "The cheapest of each distinct outbound first, then the rest by price; rows the summary points to come after the limit"]
     summary: Annotated[Summary, "What to compare without searching again"]
     price_reference: NotRequired[Annotated[MetaReference, "Daily average fare per adult of the last 90 days, from other users' searches: compare it with price / adults. Some economy round trips only"]]
-    note: NotRequired[Annotated[str, "Some sellers had not answered: a few fares may be missing"]]
+    note: NotRequired[Annotated[str, "Some sellers had not answered"]]
     cost: Annotated[int, "Searches this call spent: 1, or 0 when the same search ran in the last 15 minutes"]
     budget: Annotated[Budget, "This IP's metasearch searches and their running streak"]
 
@@ -502,6 +502,8 @@ def _dates(origin, destination, start_date, end_date, trip_days, adults, max_sto
         out["missing_dates"] = found.missing
     elif not rows and not found.note:
         notes.append("Every page loaded and none had fares for these dates")
+    if found.partial:
+        notes.append(f"Some stays failed to load on {found.partial} date{'s' * (found.partial > 1)}")
     if found.note:
         notes.append(found.note)
     if notes:
@@ -569,7 +571,7 @@ def _meta_answer(result, cost, legs, filters, cabin, currency, limit):
     out = {"currency": currency, "count": len(rows), "flights": rows,
            "summary": {"by_airline": _by_airline(result["matrix"]), **summary}}
     if not result["complete"]:
-        out["note"] = "Some sellers had not answered after 30 s, so a few fares may be missing"
+        out["note"] = "Some sellers had not answered after 30 s"
     if cabin == "ECONOMY" and (reference := _meta_reference(result["history"])):
         out["price_reference"] = reference
     return out

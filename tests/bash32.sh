@@ -153,9 +153,11 @@ grep -q "^run .* --label flights.home=/tmp/current " /tmp/docker.log || fail "it
 /tmp/current/bin/flights rollback || fail "flights rollback"
 logged "^-I /tmp/current/bin/release.py update --from \.\$" || fail "no update: $(cat /tmp/python3.log)"
 logged "^-I /tmp/current/bin/release.py rollback\$" || fail "no rollback: $(cat /tmp/python3.log)"
-# A version too damaged to hash can still be replaced or left
+# A version too damaged to hash can still be replaced, left or taken out
 mkdir -p /tmp/damaged/bin
 cp /tmp/r/bin/flights /tmp/damaged/bin/
 /tmp/damaged/bin/flights rollback || fail "flights rollback on a damaged version"
+/tmp/damaged/bin/flights uninstall || fail "flights uninstall on a damaged version"
+logged "^-I /tmp/damaged/bin/release.py uninstall\$" || fail "no uninstall when damaged: $(cat /tmp/python3.log)"
 logged "^-I /tmp/damaged/bin/release.py rollback\$" || fail "no rollback when damaged: $(cat /tmp/python3.log)"
 echo "bash 3.2: ok"

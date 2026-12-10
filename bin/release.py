@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""flights update and rollback. Each version lives apart from any checkout, in ~/.local/share/flights/releases/<id>,
+"""flights update, rollback and uninstall. Each version lives apart from any checkout, in ~/.local/share/flights/releases/<id>,
 with the symlinks current and previous. update installs the latest release with the images it published, also where
 nothing is installed yet: the release carries this file, and the README's install pipes it to python3. --from and
 install build a checkout. Python 3.9, as macOS ships it, and the standard library only.
-Usage: release.py update [--from PATH] | rollback | install PATH"""
+Usage: release.py update [--from PATH] | rollback | uninstall | install PATH"""
 import argparse
 import json
 import os
@@ -27,6 +27,8 @@ ROOT = os.path.join(HOME, ".local", "share", "flights")
 RELEASES = os.path.join(ROOT, "releases")
 CURRENT, PREVIOUS = os.path.join(ROOT, "current"), os.path.join(ROOT, "previous")
 COMMAND = os.path.join(HOME, ".local", "bin", "flights")
+# The label of the containers of the copy installed here, and of any copy's: those the terminal's commands share
+OURS, ANY = f"flights.home={CURRENT}", "flights.home"
 # Marks a version from `update --from`: what replaces it does not keep it as previous, so rollback lands on a stable one
 TRIAL = ".trial"
 
@@ -173,17 +175,17 @@ def switch(version):
         os.remove(PREVIOUS)
 
 
-def retire():
+def retire(label=OURS, seconds=5):
     """The shared container of the version left behind ends once its commands do: now, if there are none, so that prune
     finds its image free."""
     def ours(*filters):
-        listed = subprocess.run(["docker", "ps", "-q", "--filter", f"label=flights.home={CURRENT}", *filters],
+        listed = subprocess.run(["docker", "ps", "-q", "--filter", f"label={label}", *filters],
                                 capture_output=True, text=True)
         return listed.stdout.split()
     cores = ours("--filter", "label=flights.key")
     if cores:
         subprocess.run(["docker", "kill", "-s", "TERM", *cores], capture_output=True, text=True)
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + seconds
         while ours() and time.monotonic() < deadline:
             time.sleep(0.2)
 
@@ -263,6 +265,101 @@ def rollback():
     activate()
 
 
+def open_sessions():
+    """(how many agents have a session open, whether a terminal does). One whose process is gone is only a leftover."""
+    agents, terminals = set(), set()
+    for row in run("docker", "ps", "--filter", "label=flights.pid", "--format",
+                   '{{.Label "flights.pid"}} {{.Label "flights.home"}}').splitlines():
+        pid, _, home = row.partition(" ")
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:  # another user's
+            pass
+        (terminals if home else agents).add(pid)
+    return len(agents), bool(terminals)
+
+
+def uninstall():
+    """Takes out all that update put on this machine and all that flights kept since. The clients go first and the
+    program last, so one that stops halfway can run again."""
+    if sys.argv[0] == "-":
+        sys.exit("flights: run flights uninstall instead: the one that comes in a pipe cannot reach the clients")
+    need("docker")
+    if not os.path.isdir(ROOT):
+        sys.exit("flights is not installed, so there is nothing to remove")
+    agents, terminal = open_sessions()
+    if not agents:
+        retire(ANY, 10)
+        agents, terminal = open_sessions()
+    if agents:
+        sys.exit(f"flights: {agents} agent session{'s are' if agents > 1 else ' is'} open. Close the apps that use flights, "
+                 "such as Claude Code, Claude Desktop, Codex or ChatGPT Desktop, and run it again; nothing was removed")
+    if terminal:
+        sys.exit("flights: a search is running in a terminal. Run it again when it ends; nothing was removed")
+    left = run("docker", "ps", "-aq", "--filter", "label=flights.pid").split()
+    if left:
+        subprocess.run(["docker", "rm", "-f", *left], capture_output=True, text=True)
+    subprocess.run(["docker", "network", "prune", "-f", "--filter", "label=flights.pid"], capture_output=True, text=True)
+    # This copy's script, and not current's: one from before uninstall would set the clients up again
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    clients = [sys.executable, "-I", os.path.join(here, "bin", "install_clients.py"), here, "remove"]
+    if subprocess.run(clients).returncode:
+        sys.exit("flights: fix the client that failed and run flights uninstall again; the program, its images and "
+                 "what it saved are still here")
+    done = remove_images()
+    # bin/flights keeps its logs in XDG_STATE_HOME and the rest always in the first
+    state = os.path.join(HOME, ".local", "state")
+    for folder in dict.fromkeys([state, os.environ.get("XDG_STATE_HOME") or state]):
+        done = remove_folder(os.path.join(folder, "flights")) and done
+    if not remove_program() or not done:
+        sys.exit("flights: uninstalled, except what it says it kept")
+    print("flights: uninstalled")
+
+
+def remove_images():
+    """Whether every image went; a checkout's carry the same names."""
+    names, kept = {}, False
+    filters = [arg for name in ("lets-fly-core", "lets-fly-proxy")
+               for ref in (name, f"ghcr.io/francogalera/{name}") for arg in ("--filter", f"reference={ref}")]
+    for row in run("docker", "image", "ls", "--no-trunc", *filters, "--format", "{{.ID}} {{.Repository}}:{{.Tag}}").splitlines():
+        image, name = row.split(" ", 1)
+        names.setdefault(image, []).append(name)
+    for image, tags in names.items():
+        # --force, which takes every name it has at once; docker still refuses one a container runs
+        r = subprocess.run(["docker", "image", "rm", "-f", image], capture_output=True, text=True)
+        kept = kept or bool(r.returncode)
+        print(f"Image: {', '.join(tags)} {f'kept: {r.stderr.strip()}' if r.returncode else 'removed'}")
+    return not kept
+
+
+def remove_program():
+    """Whether it is gone. The version in use goes last, so while another one stays the command can try again."""
+    running = os.path.realpath(CURRENT)
+    others = [path for path in (os.path.join(RELEASES, name) for name in os.listdir(RELEASES))
+              if os.path.realpath(path) != running] if os.path.isdir(RELEASES) else []
+    if not all([remove_folder(path) for path in others]) or not remove_folder(ROOT):
+        return False
+    if target(COMMAND) == os.path.join(CURRENT, "bin", "flights"):
+        os.remove(COMMAND)
+        print(f"Command: {COMMAND} removed")
+    return True
+
+
+def remove_folder(path):
+    """Whether it is gone."""
+    if not os.path.lexists(path):
+        return True
+    try:
+        shutil.rmtree(path)
+    except OSError as e:
+        print(f"Folder: {path} kept: {e}")
+        return False
+    print(f"Folder: {path} removed")
+    return True
+
+
 def warn_path():
     folder = os.path.dirname(COMMAND)
     if folder not in os.environ.get("PATH", "").split(os.pathsep):
@@ -270,13 +367,18 @@ def warn_path():
 
 
 def main():
-    cli = argparse.ArgumentParser(prog="flights", description="Installs versions of flights apart from any checkout.")
+    cli = argparse.ArgumentParser(prog="flights", description="Installs versions of flights apart from any checkout, and takes them out.")
     sub = cli.add_subparsers(dest="command", required=True)
     up = sub.add_parser("update", help="install the latest release, or with --from a checkout to try it")
     up.add_argument("--from", dest="source", metavar="PATH", help="the checkout, new files and changes included")
     sub.add_parser("rollback", help="back to the previous version, without building")
+    sub.add_parser("uninstall", help="remove flights from this machine", description="Removes flights from this machine "
+                   "and from the apps that use it, with everything it saved. It does not ask first, and links in old "
+                   "answers stop working.")
     sub.add_parser("install", help="install a checkout as a stable version, as install.sh does").add_argument("source")
     args = cli.parse_args()
+    if args.command == "uninstall":
+        return uninstall()
     if args.command == "rollback":
         rollback()
     else:

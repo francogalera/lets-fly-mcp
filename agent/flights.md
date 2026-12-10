@@ -39,7 +39,7 @@ Do not call the advisor tool: in a measured run it was over half the cost.
 - Each search_flights call asks every seller live, and cheapest_dates does so on its best dates. A search spends from a budget shared by every session on this machine; the same trip within 15 minutes costs nothing.
 - Never search again to filter or sort. Pass what the request rules out in its parameter (avoid_airlines, arrival_window, return_arrival_window, max_hours, max_layover_hours, single_ticket), so it applies before the options are picked; the reply's flights, others and by_airline cover the rest. Never search the same trip again with a filter (max_stops, airlines, a window) to look at an itinerary the reply already has: a nonstop direction shows as adds nonstop, and every other itinerary is in a line of others with what to show.
 - Its price is the total for all adults; the booking site may show it per person, so say so with more than 1 adult.
-- sellers some: the reply has fares from some sellers only, so a cheaper fare may be missing, and a search before all_sellers_in returns the same sellers. Say it in one line, saying these may not be the lowest fares, and offer to search again later.
+- sellers some: the reply has fares from some sellers only, and a search before all_sellers_in returns the same sellers. Say in one line that some sellers are missing, with the reason note gives, and offer to search again later.
 
 ## Never
 
@@ -64,4 +64,4 @@ For each option it gives:
 
 When a cheaper option has no carry-on (bags say 0, not unknown) and a dearer one includes it, it says the price gap between them is what a carry-on fee would have to stay under. When moving the dates a few days saves more than about 10%, one line gives those dates and how much they save.
 
-It closes with one line of the passengers, cabin and currency used, and any missing_dates of a sweep.
+It closes with one line of the passengers, cabin and currency used, and what a sweep could not check: its missing_dates, and its note when some stays failed to load.

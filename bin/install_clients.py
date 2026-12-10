@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Sets up the version that current points at: the subagent and its skill for Claude Code, then the MCP clients found
 on this machine: Claude Desktop, Codex, and a plugin in the personal marketplace that ChatGPT Desktop installs. Then
-runs the link server as a service of the user. Run by release.py; safe to run again. Python 3.9, as macOS ships it.
-Usage: install_clients.py CURRENT"""
+runs the link server as a service of the user. With remove, takes all of that out, and exits with 1 if a client still
+has something. Run by release.py; safe to run again. Python 3.9, as macOS ships it.
+Usage: install_clients.py CURRENT [remove]"""
+import contextlib
+import copy
 import json
 import os
 import plistlib
@@ -19,7 +22,7 @@ HOME = os.path.expanduser("~")
 DOCKER = {k: os.environ[k] for k in ("DOCKER_HOST", "DOCKER_CONTEXT") if os.environ.get(k)}
 SERVER = {"command": FLIGHTS, "args": ["mcp"], **({"env": DOCKER} if DOCKER else {})}
 sys.path.insert(0, os.path.join(REPO, "src"))
-from letsfly.links import BASE, LABEL, UNIT  # noqa: E402  stdlib only, so it runs on the host
+from letsfly.links import BASE, LABEL, UNIT, answers  # noqa: E402  stdlib only, so it runs on the host
 # The service runs the installed command, whatever it points at
 SERVE = [os.path.join(HOME, ".local", "bin", "flights"), "links"]
 KEEPS = "it keeps what it had until the next update"
@@ -33,17 +36,21 @@ def write(path, text):
 
 
 def merge_json(path, update):
-    """Applies update to the JSON at path, keeping everything else it holds."""
+    """Applies update to the JSON at path, keeping everything else it holds, and returns it. A file with nothing to
+    change stays as it is."""
     data = {}
     try:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
+        before = copy.deepcopy(data)
         update(data)
     # Also valid JSON of another shape, which only shows when update reaches into it
     except (ValueError, AttributeError, TypeError) as e:
         raise ValueError(f"{path}: {e}") from e
-    write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    if data != before:
+        write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return data
 
 
 def claude_code():
@@ -55,9 +62,13 @@ def claude_code():
     return "Claude Code: subagent and skill copied"
 
 
+def _desktop_folder():
+    return os.path.join(HOME, "Library", "Application Support", "Claude") if sys.platform == "darwin" \
+        else os.path.join(_config(), "Claude")
+
+
 def claude_desktop():
-    folder = os.path.join(HOME, "Library", "Application Support", "Claude") if sys.platform == "darwin" \
-        else os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "Claude")
+    folder = _desktop_folder()
     if not os.path.isdir(folder):
         return "Claude Desktop: not installed, skipped"
     merge_json(os.path.join(folder, "claude_desktop_config.json"),
@@ -72,7 +83,7 @@ def codex():
     if error:
         return f"Codex: skipped, codex mcp add failed: {error}; {KEEPS}"
     # codex mcp add has no flag for env_vars, which passes variables through Codex's filtered environment
-    path = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"), "config.toml")
+    path = _codex_config()
     with open(path, encoding="utf-8") as f:
         lines = f.read().splitlines()
     at = lines.index("[mcp_servers.flights]") + 1
@@ -120,7 +131,7 @@ def links():
 
 
 def systemd():
-    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "systemd", "user", UNIT)
+    path = _unit()
     write(path, f"[Unit]\nDescription=flights: short links on {BASE}\n\n"
                 "[Service]\nExecStart=%h/.local/bin/flights links\nRestart=on-failure\nRestartSec=2\n\n"
                 "[Install]\nWantedBy=default.target\n")
@@ -133,7 +144,7 @@ def systemd():
 
 def launchd():
     """Written to the launchd docs, not yet run on a Mac."""
-    path = os.path.join(HOME, "Library", "LaunchAgents", f"{LABEL}.plist")
+    path = _unit()
     write(path, plistlib.dumps({"Label": LABEL, "ProgramArguments": SERVE, "RunAtLoad": True,
                                 "KeepAlive": True}).decode())
     domain = f"gui/{os.getuid()}"
@@ -144,6 +155,97 @@ def launchd():
             return f"Links: {BASE}, served by the launchd agent {LABEL}"
         time.sleep(0.5)
     return f"Links: wrote {path}, but launchctl bootstrap failed: {error}"
+
+
+def remove_claude_code():
+    claude = os.path.join(HOME, ".claude")
+    return "subagent and skill removed" if _drop(
+        os.path.join(claude, "agents", "flights.md"),
+        os.path.join(claude, "skills", "broad-search", "SKILL.md")) else "not there, skipped"
+
+
+def remove_claude_desktop():
+    folder, found = _desktop_folder(), []
+    if not os.path.isdir(folder):
+        return "not installed, skipped"
+    merge_json(os.path.join(folder, "claude_desktop_config.json"),
+               lambda d: found.append(d.get("mcpServers", {}).pop("flights", None)))
+    return "flights removed; restart the app" if any(found) else "not there, skipped"
+
+
+def remove_codex():
+    for name in ("flights", "broad-search"):
+        _drop(os.path.join(HOME, ".agents", "skills", name, "SKILL.md"))
+    if shutil.which("codex"):
+        error = _run("codex", "mcp", "remove", "flights")
+        if error:
+            raise ValueError(f"codex mcp remove: {error}")
+        return "flights removed, with its skills"
+    path = _codex_config()
+    with contextlib.suppress(FileNotFoundError), open(path, encoding="utf-8") as f:
+        if "[mcp_servers.flights]" in f.read():
+            return f"not installed, skipped; {path} still names flights"
+    return "not installed, skipped"
+
+
+def remove_plugin():
+    root = os.path.join(HOME, ".codex", "plugins", "flights")
+    market = os.path.join(HOME, ".agents", "plugins", "marketplace.json")
+    there, found = os.path.isdir(root), []
+
+    def drop(data):
+        kept = [p for p in data.get("plugins", []) if p.get("name") != "flights"]
+        if len(kept) < len(data.get("plugins", [])):
+            found.append(True)
+            data["plugins"] = kept
+    left = merge_json(market, drop)
+    # All plugin() writes where there was no marketplace
+    if found and left == {"name": "personal", "plugins": []}:
+        os.remove(market)
+    if there:
+        shutil.rmtree(root)
+    return "removed; if ChatGPT Desktop has it installed, remove it there too" if there or found else "not there, skipped"
+
+
+def remove_links():
+    path = _unit()
+    if not os.path.exists(path):
+        return "not there, skipped"
+    if sys.platform == "darwin":
+        error = _run("launchctl", "bootout", f"gui/{os.getuid()}", path)
+    else:
+        error = _run("systemctl", "--user", "disable", "--now", UNIT)
+    # It also fails where nothing could start it
+    if error and answers():
+        raise ValueError(f"{error}; the link server still runs")
+    os.remove(path)
+    if sys.platform != "darwin":
+        _run("systemctl", "--user", "daemon-reload")
+    return "service removed"
+
+
+def _drop(*paths):
+    """Whether any of the files was there. A skill's folder goes too, unless it holds something else."""
+    there = [path for path in paths if os.path.lexists(path)]
+    for path in there:
+        os.remove(path)
+        if os.path.basename(path) == "SKILL.md":
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.dirname(path))
+    return bool(there)
+
+
+def _config():
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+
+
+def _codex_config():
+    return os.path.join(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"), "config.toml")
+
+
+def _unit():
+    return os.path.join(HOME, "Library", "LaunchAgents", f"{LABEL}.plist") if sys.platform == "darwin" \
+        else os.path.join(_config(), "systemd", "user", UNIT)
 
 
 def _run(*args):
@@ -170,5 +272,18 @@ def main():
             print(f"{setup.__name__}: skipped: {e}; {KEEPS}")
 
 
+def remove():
+    """Takes every client's setup out, and returns 1 if one still has something."""
+    left = 0
+    for client, undo in (("Claude Code", remove_claude_code), ("Claude Desktop", remove_claude_desktop),
+                         ("Codex", remove_codex), ("Plugin", remove_plugin), ("Links", remove_links)):
+        try:
+            print(f"{client}: {undo()}")
+        except (OSError, ValueError) as e:
+            print(f"{client}: failed: {e}")
+            left = 1
+    return left
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(remove() if sys.argv[2:] == ["remove"] else main())

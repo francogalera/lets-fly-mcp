@@ -19,6 +19,8 @@ SEARCH = "/tmp/flights-search"
 ENDING = 75
 # Seconds a retired container waits for a command that touched the file and is still starting
 LEASE = 3
+# Set once something arrives on stdin: bin/flights has links.record write there when the progress line is gone
+answered = threading.Event()
 
 
 def keep(idle, path=COMMANDS, poll=0.2, lease=LEASE):
@@ -68,7 +70,7 @@ def _open(path):
 def _until_stdin_ends():
     # os.read, as a thread inside sys.stdin.read would break the interpreter's exit
     while os.read(0, 65536):
-        pass
+        answered.set()
     os._exit(130)
 
 

@@ -893,19 +893,20 @@ class Terminal(Base):
             printed = self.terminal("search", "EZE", "BOS", "2026-12-10").splitlines()
         finally:
             client.fetch = real
-        self.assertEqual(printed[0], "1  USD 720  JetSMART, LATAM  ·  Google Flights (the link lists where to buy)  ·  "
-                                     "carry-on no, checked not reported  ·  separate tickets")
+        self.assertEqual(printed.pop(0), "Top picks")
+        self.assertEqual(printed[0], "1  USD 720 (cheapest)  JetSMART, LATAM  ·  Google Flights (the link lists where to "
+                                     "buy)  ·  carry-on no, checked not reported  ·  separate tickets")
         self.assertEqual(printed[1], "   Out   Thu 10 Dec  05:50 EZE → 20:30 BOS     16h42  1 stop: SCL 2h55"
                                      "                               JA709 LA2502")
         self.assertEqual(printed[3], "   also at this fare:")
         self.assertTrue(printed[4].startswith("   Out   Thu 10 Dec  09:50 EZE → 00:30 BOS +1  16h42  1 stop: SCL 2h55 "))
         self.assertEqual(printed[4].split()[-3:-1], ["JA711", "LA2504"])
         self.assertTrue(printed[4].split()[-1].startswith("https://www.google.com/travel/flights/booking?tfs="))
-        at = printed.index("2  USD 845  Aerolíneas Argentinas, Delta  ·  Google Flights (the link lists where to buy)  ·  "
-                           "carry-on yes, checked not reported  ·  adds single ticket, carry-on")
+        at = printed.index("2  USD 845 (adds single ticket, carry-on)  Aerolíneas Argentinas, Delta  ·  Google Flights "
+                           "(the link lists where to buy)  ·  carry-on yes, checked not reported")
         self.assertEqual(printed[at + 1], "   Out   Thu 10 Dec  19:40 EZE → 08:20 BOS +1  14h42  "
                                           "1 stop: JFK/LGA 2h50 overnight airport change  AR1300 DL2100")
-        self.assertEqual(printed[at + 3:], ["", "1 more flight from USD 980: --limit 5 shows it", "2 options · USD for 1 adult"])
+        self.assertEqual(printed[at + 3:], ["", "1 other flight from USD 980: --limit 5 shows it", "2 options · USD for 1 adult"])
 
     def test_nothing_found_on_search_is_one_line(self):
         for kind in ("no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out"):
@@ -990,7 +991,28 @@ class Terminal(Base):
         self.assertEqual(printed, ["No fares found for these dates"])
         reply = dict(reply, missing_dates=["2026-12-11"], note="Some sellers did not answer")
         printed = self.replied("cheapest_dates", reply, "dates", "EZE", "BOS", "2026-12-10", "2026-12-20")
-        self.assertEqual(printed, ["No fares found for these dates", "Unknown, their page failed to load: 2026-12-11"])
+        self.assertEqual(printed, ["No fares found for these dates",
+                                   "Couldn't check 1 date: 11 Dec"])
+
+    def test_dates_not_checked_take_one_line(self):
+        reply = {"currency": "USD", "count": 1, "sellers": "all", "all_sellers_in": 0, "cost": 0,
+                 "dates": [{"date": "2027-02-03", "price": 640.0}]}
+        for missing, line in (
+                (["2027-02-01"], "Couldn't check 1 date: 01 Feb"),
+                (["2027-02-01", "2027-02-02", "2027-02-04", "2027-02-27", "2027-02-28", "2027-03-01"],
+                 "Couldn't check 6 dates: 01-02, 04, 27-28 Feb, 01 Mar"),
+                ([f"2027-02-{day:02d}" for day in range(1, 28, 2)],
+                 "Couldn't check 14 dates")):
+            with self.subTest(line):
+                printed = self.replied("cheapest_dates", dict(reply, missing_dates=missing), "dates", "EZE", "BOS",
+                                       "2027-02-01", "2027-03-31")
+                self.assertEqual(printed[-2:], ["1 date · USD for 1 adult", line])
+
+    def test_a_note_leaves_room_for_when_every_seller_is_back(self):
+        reply = {"currency": "USD", "count": 1, "sellers": "some", "all_sellers_in": 140, "cost": 0, "note": "A note",
+                 "dates": [{"date": "2027-02-03", "price": 640.0}]}
+        printed = self.replied("cheapest_dates", reply, "dates", "EZE", "BOS", "2027-02-01", "2027-03-31")
+        self.assertEqual(printed[-2:], ["A note", "Some sellers only: every seller is back in 140 s"])
 
     def test_nothing_found_on_airports_is_one_line(self):
         self.assertEqual(self.terminal("airports", "zzzzqq").splitlines(), ["No airport matches 'zzzzqq'"])
@@ -1130,22 +1152,39 @@ class Terminal(Base):
         with mock.patch.object(tools, "search_flights", return_value=reply) as search:
             printed = self.terminal("search", "EZE", "BOS", "2026-12-10", "--limit", "2").splitlines()
         self.assertEqual(search.call_args.kwargs["limit"], 2)
-        at = printed.index("More flights, cheapest first:")
+        at = printed.index("Other flights")
         self.assertEqual(printed[at + 1:at + 5], [
             "2  USD 980  American  ·  Google Flights (the link lists where to buy)  ·  bags not reported",
             "   Out   Thu 10 Dec  22:00 EZE → 09:40 BOS +1  13h42  nonstop  AA900",
             "   https://x.test/9",
             ""])
         self.assertEqual(printed[at + 5], "3  USD 990  American  ·  Google Flights (the link lists where to buy)  ·  bags not reported")
-        self.assertIn("21 more flights: a higher --limit shows them", printed)
+        self.assertIn("21 other flights: a higher --limit shows them", printed)
 
     def test_block_by_default_more_flights_are_one_line_and_cost_one_row(self):
         reply = dict(ONE_ROW, others=[OTHER], others_total=1)
         with mock.patch.object(tools, "search_flights", return_value=reply) as search:
             printed = self.terminal("search", "EZE", "BOS", "2026-12-10").splitlines()
         self.assertEqual(search.call_args.kwargs["limit"], 1)
-        self.assertIn("1 more flight from USD 980: --limit 5 shows it", printed)
+        self.assertIn("1 other flight from USD 980: --limit 5 shows it", printed)
+        self.assertEqual(printed[0], "Top pick")
+        self.assertTrue(printed[1].startswith("1  USD 720 (cheapest)  "), printed[1])
         self.assertNotIn("AA900", "\n".join(printed))
+
+    def test_block_picks_have_no_title_with_no_other_flights_and_no_label_when_alone(self):
+        printed = self.replied("search_flights", ONE_ROW, "search", "EZE", "BOS", "2026-12-10")
+        self.assertTrue(printed[0].startswith("1  USD 720  JetSMART"), printed[0])
+        two = dict(ONE_ROW, count=2, flights=[ONE_ROW["flights"][0], dict(OTHER, adds=["nonstop", "other_airport"])])
+        printed = self.replied("search_flights", two, "search", "EZE", "BOS", "2026-12-10")
+        self.assertTrue(printed[0].startswith("1  USD 720 (cheapest)  JetSMART"), printed[0])
+        self.assertTrue(any(line.startswith("2  USD 980 (adds nonstop, other airport)  American") for line in printed))
+        # An outbound's price is not the trip's
+        estimated = dict(two, flights=[dict(two["flights"][0], price_estimated=True), two["flights"][1]])
+        printed = self.replied("search_flights", estimated, "search", "EZE", "BOS", "2026-12-10")
+        self.assertTrue(printed[0].startswith("1  USD 720  JetSMART"), printed[0])
+        unknown = dict(two, flights=[dict(row, price=None) for row in two["flights"]])
+        printed = self.replied("search_flights", unknown, "search", "EZE", "BOS", "2026-12-10")
+        self.assertTrue(printed[0].startswith("1  price unknown  JetSMART"), printed[0])
 
     def test_footer_meta_says_when_the_count_is_this_sessions_only_and_warns_on_stderr(self):
         self.serve(fake.Session())
@@ -1157,21 +1196,21 @@ class Terminal(Base):
         self.assertTrue(self.err.startswith("Warning: This session has searched the metasearch for 250 s in a row"))
 
     def test_footer_counts_the_options_shown_and_gives_the_reason_sellers_are_missing_once(self):
-        note = "Some sellers are unavailable, usually for hours, so a cheaper fare may be missing"
+        note = "Some sellers are unavailable, usually for hours"
         reply = dict(ONE_ROW, others=[OTHER], others_total=4,
                      note=note, sellers="some", all_sellers_in=None, cost=1)
         printed = self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10")
-        self.assertEqual(printed[-4:], ["", "4 more flights from USD 980: --limit 5 shows them", "1 option · USD for 1 adult",
+        self.assertEqual(printed[-4:], ["", "4 other flights from USD 980: --limit 5 shows them", "1 option · USD for 1 adult",
                                         note])
         self.assertNotIn("American", "\n".join(printed))
         self.assertNotIn("Some sellers only", "\n".join(printed))
         self.assertNotIn("Cost", "\n".join(printed))
 
-    def test_footer_some_sellers_without_a_reason_still_say_a_fare_may_be_missing(self):
+    def test_footer_some_sellers_without_a_reason_still_say_so(self):
         reply = dict(ONE_ROW, sellers="some", all_sellers_in=140, cost=0)
         printed = self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10")
         self.assertEqual(printed[-2:], ["1 option · USD for 1 adult",
-                                        "Some sellers only, so a cheaper fare may be missing: every seller is back in 140 s"])
+                                        "Some sellers only: every seller is back in 140 s"])
 
 
 FLOWN_4C = fake.itinerary([fake.segment([fake.flight("IB6800", "EZE", "MAD", "2027-04-14 10:00", "2027-04-15 02:00",

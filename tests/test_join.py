@@ -4,11 +4,12 @@ import contextlib
 import io
 import json
 import unittest
+from unittest import mock
 
 import fake_metasearch as fake
 from fake_pages import days, leg, page, row
 from test_decode import GLUED, NIGHT, REGIONAL
-from letsfly import client, decode, fares, links, params, search, tools
+from letsfly import client, decode, fares, links, params, progress, search, tools
 from test_metasearch import Base
 
 DAY = "2027-03-05"
@@ -237,6 +238,58 @@ class Joined(Base):
                                         {"date": "2027-03-01", "return": "2027-03-09", "price": 90,
                                          "same_price_stays": [9]}])
 
+    def test_dates_with_one_stay_that_loaded_are_not_missing(self):
+        def fetch(url):
+            out, back = sorted(days(url))
+            if out == "2027-03-02" or back == "2027-03-08":
+                raise TimeoutError("simulated")
+            return page([row([leg("AR1400", "AEP", "MDZ", f"{out} 08:00", f"{out} 09:50", "Aerolíneas")], 100, 110)])
+        client.fetch = fetch
+        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03", trip_days=7, max_trip_days=8, currency="ARS")
+        self.assertEqual(([r["date"] for r in out["dates"]], out["missing_dates"]),
+                         (["2027-03-01", "2027-03-03"], ["2027-03-02"]))
+        self.assertTrue(out["note"].startswith("Some stays failed to load on 1 date. "), out["note"])
+
+    def test_dates_skipped_after_blocked_pages_are_missing_too(self):
+        outcomes = [search._Day("2027-03-01", price=("2027-03-01", None, 100)), search._Day("2027-03-02"),
+                    search._Day("2027-03-03", attempted=False, failure="skipped after repeated blocked pages")]
+        self.assertEqual(search._collect(outcomes, 3, 1)[1:], (["2027-03-03"], 0))
+
+    def steps(self, tool, *args, **arguments):
+        """What the terminal's line says while tool runs."""
+        with mock.patch.object(progress, "step") as step:
+            tool(*args, **arguments)
+        return [call.args[0] for call in step.call_args_list]
+
+    def test_steps_of_a_search(self):
+        self.serve(fake.Session(meta_one_way()))
+        self.assertEqual(self.steps(self.search), [f"{DAY}: asking Google Flights and every seller",
+                                                   f"{DAY}: waiting for the sellers"])
+
+    def test_steps_of_a_search_do_not_say_that_google_answered_when_it_failed(self):
+        def down(url):
+            raise client.SearchTimeout("simulated")
+        client.fetch = down
+        self.serve(fake.Session(meta_one_way()))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse([step for step in self.steps(self.search) if "answered" in step])
+
+    def test_steps_of_a_search_of_google_alone_wait_for_nobody_else(self):
+        self.assertEqual(self.steps(self.search, currency="ARS"), [f"{DAY}: asking Google Flights"])
+
+    def test_steps_of_the_dates_count_googles_then_the_ones_searched_live(self):
+        self.sweep_by_trip({})
+        self.serve(ByDay({}, graph={"cheapflights": []}))
+        self.assertEqual(self.steps(tools.cheapest_dates, "AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7),
+                         ["Google Flights: 1 of 2 dates", "Google Flights: 2 of 2 dates",
+                          "Every seller: date 1 of 2", "Every seller: date 2 of 2"])
+
+    def test_steps_of_the_dates_with_several_stays_count_pages(self):
+        self.sweep_by_trip({})
+        steps = self.steps(tools.cheapest_dates, "AEP", "MDZ", "2027-03-01", "2027-03-01", trip_days=7, max_trip_days=8,
+                           currency="ARS")
+        self.assertEqual(steps, ["Google Flights: 1 of 2 pages", "Google Flights: 2 of 2 pages"])
+
     def test_dates_sweep_every_stay_of_a_range(self):
         prices = {("2027-03-01", "2027-03-08"): 100, ("2027-03-01", "2027-03-09"): 95,
                   ("2027-03-02", "2027-03-09"): 120, ("2027-03-02", "2027-03-10"): None,
@@ -252,11 +305,11 @@ class Joined(Base):
                              prices[pair], 110)])
         client.fetch = fetch
         query, sweep_days, stays = params.date_search("AEP", "MDZ", "2027-03-01", "2027-03-03", 7, 1, "ANY", "USD", 8)
-        rows, missing = search.dates(query, sweep_days, stays)
+        rows, missing, partial = search.dates(query, sweep_days, stays)
         self.assertEqual(sorted(asked), sorted(prices))
         self.assertEqual(sorted(rows), [("2027-03-01", "2027-03-08", 100), ("2027-03-01", "2027-03-09", 95),
                                         ("2027-03-02", "2027-03-09", 120)])
-        self.assertEqual(missing, ["2027-03-02", "2027-03-03"])
+        self.assertEqual((missing, partial), (["2027-03-03"], 1))
 
 
     def two_cheaper_metasearch_fares(self):

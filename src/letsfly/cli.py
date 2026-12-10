@@ -4,7 +4,7 @@ import argparse
 import difflib
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 REPO = "https://github.com/francogalera/lets-fly-mcp"
 ISSUES = f"{REPO}/issues"
@@ -20,7 +20,8 @@ GROUPS = (
         ("airports QUERY", "airports by code, city or name"),
         ("stop", "stop the container the searches share, which stops by itself after 15 minutes without one"),
         ("update [--from PATH]", "install the latest release, or a checkout to try it"),
-        ("rollback", "back to the previous version, without building"))),
+        ("rollback", "back to the previous version, without building"),
+        ("uninstall", "take flights off this machine, with all it installed and saved"))),
     ("started for you", (
         ("mcp", "the MCP server over stdio, which your agent starts"),
         ("links", "the link server, which runs as a service of the user"))),
@@ -39,8 +40,54 @@ def main(argv):
     if not argv or argv[0] in ("help", "-h", "--help"):
         print(overview())
         return 0
-    parse(argv)
+    _announce(parse(argv))
     return GO_ON
+
+
+def _announce(args):
+    """The search about to run, since Docker takes a moment to start; only a terminal sees it. A range given backwards is
+    searched in order (params.date_search), which a script hears about too."""
+    if args.command not in ("search", "dates", "airports", "meta"):
+        return
+    days = _days(args.start_date, args.end_date) if args.command == "dates" else None
+    if days and days[0] > days[1]:
+        # It starts today at the earliest
+        days = max(days[1], min(date.today(), days[0])), days[0]
+        print(f"flights: START comes after END, so the range searched is {days[0]} to {days[1]}", file=sys.stderr)
+    if not sys.stderr.isatty():
+        return
+    if args.command == "airports":
+        line = f"Searching airports for {args.query}"
+    elif args.command == "dates":
+        start, end = [f"{day:%d} {MONTHS[day.month - 1]}" for day in days] if days else (args.start_date, args.end_date)
+        some = args.limit > 0 and not (days and (days[1] - days[0]).days < args.limit)
+        line = _sweep(args, f"from {start} to {end}", args.limit if some else None)
+    elif months(args.date):
+        first, last = (MONTHS[month - 1] for month in months(args.date))
+        line = _sweep(args, f"in {first}" if first == last else f"from {first} to {last}", args.dates or 3)
+    else:
+        line = f"Searching {_route(args)} on {args.date}" + (f", back on {args.return_date}" if args.return_date else "")
+    print(f"{line}…", file=sys.stderr)
+
+
+def _sweep(args, when, count):
+    """What a search of a range of dates looks for: its count cheapest, or every one of them with None."""
+    shortest, longest = args.stay or (None, None)
+    trip = "one way" if not shortest else "and stay " + (f"{shortest} to {longest} days" if (longest or 0) > shortest else
+                                                         f"{shortest} day{'s' * (shortest > 1)}")
+    wanted = "" if count is None else " for the cheapest date" if count == 1 else f" for the {count} cheapest dates"
+    return f"Checking every day {when}{wanted} to fly {_route(args)} {trip}"
+
+
+def _route(args):
+    return f"{args.origin.upper()} → {args.destination.upper()}"
+
+
+def _days(*texts):
+    try:
+        return tuple(datetime.strptime(text, "%Y-%m-%d").date() for text in texts)
+    except ValueError:  # its own error says so, inside
+        return None
 
 
 def parse(argv):
@@ -103,12 +150,14 @@ def _parser():
     def limit(p, default, what):
         p.add_argument("--limit", type=int, default=default, metavar="N", help=what)
 
-    search = command("search", "Flights from every seller, cheapest first: on a date, or on the cheapest dates of whole "
-                     "months.", f"LHR JFK {out} {back}", "LHR JFK mar-apr --stay 14-21 --dates 5")
+    search = command("search", "Flights from every seller, on a date or on the cheapest dates of whole months.\n\n"
+                     "Top picks are the cheapest flight and up to 2 that add something: a nonstop, a\n"
+                     "single ticket, a bag or another airport. Other flights are the rest, by price.",
+                     f"LHR JFK {out} {back}", "LHR JFK mar-apr --stay 14-21 --dates 5")
     route(search)
     search.add_argument("date", metavar="DATE", help="YYYY-MM-DD, or months: mar, or mar-apr, each the next one to come")
     search.add_argument("return_date", nargs="?", metavar="RETURN", help="YYYY-MM-DD, for a round trip; not with months")
-    limit(search, None, "also show the next N cheapest flights; with --json, the lines in others, 3 by default")
+    limit(search, None, "also show the N cheapest of the other flights; with --json, the lines in others, 3 by default")
     stay(search, "with months: ")
     search.add_argument("--dates", type=_count, metavar="N", help="with months: how many of the cheapest dates to search, "
                                                                   "3 by default")
@@ -141,8 +190,8 @@ def _parser():
                         ("build", "Rebuilds both images after changing src/ or docker/."),
                         ("image", "Prints the tag of the core image."), ("images", "Prints the tags of both images.")):
         command(name, about)
-    # bin/flights sends these two to bin/release.py: here they are only names to suggest
-    for name in ("update", "rollback"):
+    # bin/flights sends these to bin/release.py: here they are only names to suggest
+    for name in ("update", "rollback", "uninstall"):
         command(name, None)
     return cli, sub.choices
 

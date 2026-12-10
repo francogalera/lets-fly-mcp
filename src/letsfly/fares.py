@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date
 
-from letsfly import airports, errors, metasearch, search
+from letsfly import airports, errors, metasearch, progress, search
 
 # Google's cheapest dates miss those where an agency undercuts it, so the dates other users found cheapest join them
 GOOGLE_TOP, STORED_TOP = 3, 2
@@ -55,6 +55,8 @@ class Dates:
     """What one sweep gives the reply: Google's price per date, the live fares that beat it, and the sellers."""
     sweep: list
     missing: list
+    # Dates with a price but a stay whose page failed
+    partial: int = 0
     lowest: dict = field(default_factory=dict)
     ties: dict = field(default_factory=dict)
     cost: int = 0
@@ -240,9 +242,9 @@ def _why_some(failed, reference=False):
     """Why some sellers only answered when no time for the rest is known: one failed, which a retry asks again (a
     failed search is not cached), or the budget may be blocked."""
     if failed:
-        missing = "a cheaper fare and the price reference may be missing" if reference else "a cheaper fare may be missing"
-        return f"Some sellers did not answer, so {missing}; searching the same trip again in a few minutes may bring them"
-    return "Some sellers are unavailable, usually for hours, so a cheaper fare may be missing"
+        lost = ", so the price reference may be missing" if reference else ""
+        return f"Some sellers did not answer{lost}; searching the same trip again in a few minutes may bring them"
+    return "Some sellers are unavailable, usually for hours"
 
 
 def _log(e):
@@ -268,11 +270,14 @@ def flights(query, max_stops, cabin, live):
     alone. A Google error with no fare at all comes back in error, for the caller to raise."""
     legs = _trip(query) if live else None
     meta = LIVE.submit(_live, legs, query.adults, cabin, len(legs) == 2) if legs else None
+    progress.step(f"{query.dates[0]}: asking Google Flights" + " and every seller" * bool(meta))
     try:
         trips, lost, reference = search.flights(query)
         google_error = None
     except errors.FlightsError as e:  # the metasearch's fares may still answer
         trips, lost, reference, google_error = [], 0, None, e
+    if meta:
+        progress.step(f"{query.dates[0]}: waiting for the sellers")
     result, cost, meta_error, pause = meta.result() if meta else (None, 0, None, None)
     asked, shared = search.split(trips, query.airlines)
     fares = list(_google(asked))
@@ -288,7 +293,7 @@ def flights(query, max_stops, cabin, live):
     if lost:
         notes.append(f"The return page failed to load for {lost} of the outbounds, so their round trips are missing")
     if result and not result["complete"]:
-        notes.append("Some sellers had not answered after 30 s, so a few fares may be missing")
+        notes.append("Some sellers had not answered after 30 s")
     if live and not legs:
         notes.append(_unpriced(query))
     elif live and not every and not pause:
@@ -310,7 +315,7 @@ def multi_city(legs, adults, cabin, max_stops, codes, hours, limits=None):
         return Found(cost=cost, error=empty)
     notes = []
     if result and not result["complete"]:
-        notes.append("Some sellers had not answered after 30 s, so a few fares may be missing")
+        notes.append("Some sellers had not answered after 30 s")
     if result is None:
         notes.append("The sellers that price a multi-city trip as one are paused: search again after all_sellers_in, "
                      "or each leg on its own, on separate tickets")
@@ -330,10 +335,10 @@ def _filtered_out(max_stops, codes, hours, limits):
 def dates(query, days, stays, adults, max_stops, live):
     """Google's sweep of the range over every stay, one row per date at its cheapest stay, then its best dates
     confirmed live on every seller. live=False sweeps alone."""
-    pairs, missing = search.dates(query, days, stays)
+    pairs, missing, partial = search.dates(query, days, stays)
     sweep, ties = _per_date(pairs)
     trip = _trip(query) if live and sweep else None
-    out = Dates(sweep, missing, ties=ties)
+    out = Dates(sweep, missing, partial, ties=ties)
     if trip:
         out.lowest, out.cost, out.every, out.pause, error = LIVE.submit(_confirm, trip, sweep, stays, adults, max_stops).result()
         if error:
@@ -386,7 +391,8 @@ def _confirm(trip, sweep, stays, adults, max_stops):
         if len(candidates) < GOOGLE_TOP + STORED_TOP and pair not in candidates:
             candidates.append(pair)
     lowest, cost = {}, 0
-    for day, back in candidates:
+    for n, (day, back) in enumerate(candidates, 1):
+        progress.step(f"Every seller: date {n} of {len(candidates)}")
         legs = [(origin, destination, day)] + ([(destination, origin, back)] if back else [])
         result, spent, error, pause = _live(legs, adults, "ECONOMY", bool(back))
         cost += spent

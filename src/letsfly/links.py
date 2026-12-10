@@ -22,6 +22,9 @@ ON = os.environ.get("FLIGHTS_LINKS") == "1"
 # Surrogates are bytes that were not UTF-8, which no url holds
 LINE = re.compile(r"LINK ([a-z2-7]{8}) (https://[^\s\"'<>\\\ud800-\udfff]+)\n?")
 ID = re.compile(r"/([a-z2-7]{8})")
+# progress.py's
+STEP = re.compile(r"STEP ([^\x00-\x1f\x7f-\x9f]*)\n")
+ERASE = "\r\x1b[K"
 # Every recorder also appends here, so an unknown id costs the server one stat however many session files there are
 INDEX = "index.tsv"
 _lock = threading.Lock()
@@ -41,10 +44,15 @@ def short(url):
     """The short link for url, or url itself when links are off or it is not a plain https link."""
     if not ON or not valid(key(url), url):
         return url
-    with _lock:
-        sys.stderr.write(f"LINK {key(url)} {url}\n")
-        sys.stderr.flush()
+    say(f"LINK {key(url)} {url}")
     return f"{BASE}/{key(url)}"
+
+
+def say(line):
+    """One whole line on stderr, for record: searches run in threads."""
+    with _lock:
+        sys.stderr.write(f"{line}\n")
+        sys.stderr.flush()
 
 
 def session_file(root, name, now=None):
@@ -54,19 +62,35 @@ def session_file(root, name, now=None):
     return os.path.join(root, time.strftime("%Y/%m/%d", now), f"{time.strftime('%H%M%S', now)}-{name}.tsv")
 
 
-def record(lines, path, passthrough, index=None, diagnostics=None):
+def record(lines, path, passthrough, index=None, diagnostics=None, ack=None):
     """Appends "<id>\\t<url>" for each valid LINK line, once per id, to path, which is made at the first link, and to
     index when given; a line starting with { (a source that failed, fares._log) goes to diagnostics when given, and
-    every other line to passthrough. It never stops reading: the core's stderr has no other reader."""
-    seen, out, broken, unindexed = set(), None, False, False
+    every other line to passthrough. With ack, a STEP line is drawn over the one before, and ack hears when an empty one
+    left none. It never stops reading: the core's stderr has no other reader."""
+    seen, out, broken, unindexed, drawn = set(), None, False, False, False
+
+    def show(line):
+        nonlocal drawn
+        passthrough.write(ERASE * drawn + line)
+        passthrough.flush()
+        drawn = False
+
     try:
         for line in lines:
             if diagnostics and line.startswith("{") and _diagnose(diagnostics, line):
                 continue
+            step = STEP.fullmatch(line) if ack else None
+            if step:
+                drawn = True  # nothing yet is erased the same
+                show(step[1][:_columns(passthrough) - 1])
+                drawn = bool(step[1])
+                if not drawn:
+                    ack.write("\n")
+                    ack.flush()
+                continue
             found = LINE.fullmatch(line)
             if not found or not valid(*found.groups()):
-                passthrough.write(line)
-                passthrough.flush()
+                show(line)
                 continue
             if found.group(1) in seen or broken:
                 continue
@@ -79,8 +103,7 @@ def record(lines, path, passthrough, index=None, diagnostics=None):
                 out.flush()
             except OSError as e:
                 broken = True
-                passthrough.write(f"flights: links of this session cannot be kept in {path}: {e}\n")
-                passthrough.flush()
+                show(f"flights: links of this session cannot be kept in {path}: {e}\n")
                 continue
             if index is None or unindexed:
                 continue
@@ -90,15 +113,21 @@ def record(lines, path, passthrough, index=None, diagnostics=None):
                     shared.write(f"{found.group(1)}\t{found.group(2)}\n")
             except OSError as e:
                 unindexed = True
-                passthrough.write(f"flights: new links of this session open once the link server restarts: {index} "
-                                  f"cannot be appended to: {e}\n")
-                passthrough.flush()
+                show(f"flights: new links of this session open once the link server restarts: {index} "
+                     f"cannot be appended to: {e}\n")
     finally:
         if out is not None:
             try:
                 out.close()
             except OSError:
                 pass
+
+
+def _columns(terminal):
+    try:
+        return os.get_terminal_size(terminal.fileno()).columns or 80
+    except OSError:
+        return 80
 
 
 def _diagnose(path, line):
@@ -226,7 +255,8 @@ if __name__ == "__main__":
     if command == "record":  # record ROOT NAME [DIAGNOSTICS], from the core's stderr, UTF-8 whatever the host's locale
         for stream in (sys.stdin, sys.stderr):
             stream.reconfigure(encoding="utf-8", errors="surrogateescape")
-        record(sys.stdin, session_file(*args[:2]), sys.stderr, os.path.join(args[0], INDEX), (args[2:] or [None])[0])
+        record(sys.stdin, session_file(*args[:2]), sys.stderr, os.path.join(args[0], INDEX), (args[2:] or [None])[0],
+               sys.stdout)
     elif command == "serve":  # serve ROOT
         server(args[0]).serve_forever()
     elif command == "ensure":

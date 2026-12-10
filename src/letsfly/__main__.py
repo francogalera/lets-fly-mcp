@@ -4,7 +4,7 @@ import re
 import sys
 from datetime import date, datetime, timedelta
 
-from letsfly import audit, cli, errors, models, shared, tools
+from letsfly import audit, cli, errors, models, progress, shared, tools
 
 
 def main():
@@ -35,6 +35,7 @@ def _run(command, args, as_json):
         args["trip_days"], args["max_trip_days"] = args.pop("stay") or (None, None)
     out = {"search": tools.search_flights, "dates": tools.cheapest_dates, "airports": tools.find_airports,
            "meta": tools.meta_flights}[command](**args)
+    progress.done()
     if as_json:
         print(json.dumps(out, ensure_ascii=False, indent=1))
     else:
@@ -49,6 +50,7 @@ def _by_months(args, months, stay, count, as_json, show):
     rows = sweep.get("dates", [])
     replies = [tools.search_flights(origin, destination, row["date"], row.get("return"), limit=args["limit"])
                for row in rows]
+    progress.done()
     codes = [errors.exit_code(reply) for reply in replies]
     # One date that answered is an answer, as a search is with one source down
     code = errors.exit_code(sweep) or (codes[0] if codes and all(codes) else 0)
@@ -102,7 +104,7 @@ def _text(command, out, args, widths=None, show=0):
         return [f"No airport matches '{args['query']}'"]
     if command == "dates" and not out["dates"]:
         # Its note tells the agent which tool to try next, which a terminal user has no use for
-        return ["No fares found for these dates"] + [line for line in _notes(out) if line.startswith("Unknown")]
+        return ["No fares found for these dates", *_unchecked(out)]
     lines = list(_flights(out, widths, show) if command in ("search", "meta") else TEXT[command](out))
     if command in ("search", "meta"):
         lines.append(f"{out['count']} option{'s' * (out['count'] != 1)} · {out['currency']} for 1 adult")
@@ -119,14 +121,32 @@ def _text(command, out, args, widths=None, show=0):
     return lines
 
 
+def _unchecked(out):
+    """The dates of a sweep that could not be read, in one line; only their number when they are too scattered for it."""
+    days = [date.fromisoformat(day) for day in out.get("missing_dates", [])]
+    if not days:
+        return
+    runs = []
+    for day in days:
+        if runs and day.day > 1 and day - runs[-1][-1] == timedelta(days=1):
+            runs[-1].append(day)
+        else:
+            runs.append([day])
+    which = ""
+    for run, after in zip(runs, [*runs[1:], None]):
+        which += f"{run[0]:%d}" + (f"-{run[-1]:%d}" if run[1:] else "")
+        which += f" {cli.MONTHS[run[0].month - 1]}" * (not after or after[0].month != run[0].month) + ", " * bool(after)
+    yield f"Couldn't check {len(days)} date{'s' * (len(days) > 1)}" + f": {which}" * (len(runs) <= 8)
+
+
 def _notes(out):
-    if out.get("missing_dates"):
-        yield f"Unknown, their page failed to load: {', '.join(out['missing_dates'])}"
+    yield from _unchecked(out)
     if out.get("note"):
         yield out["note"]
-    elif out.get("sellers") == "some":
+    # A note says why some sellers are missing, unless it is known when they are back
+    if out.get("sellers") == "some" and (out.get("all_sellers_in") or not out.get("note")):
         back = f": every seller is back in {out['all_sellers_in']} s" if out.get("all_sellers_in") else ""
-        yield f"Some sellers only, so a cheaper fare may be missing{back}"
+        yield f"Some sellers only{back}"
 
 
 WORDS = {"find_airports": "'flights airports'", "search_flights": "'flights search'", "cheapest_dates": "'flights dates'",
@@ -137,19 +157,23 @@ BAGS = {0: "no", 1: "yes", None: "not reported"}
 
 
 def _flights(out, widths=None, show=0):
-    """Each option as a numbered block whose legs, and those of its other times, line up in columns; then the next
-    show cheapest itineraries the same way under a title, and one line about the rest."""
-    blocks = _blocks(out, show)
+    """Each option as a numbered block whose legs, and those of its other times, line up in columns; then the show
+    cheapest of the other itineraries the same way, each group under a title, and one line about the rest."""
+    blocks, others = _blocks(out, show), out.get("others_total", 0)
     widths = widths or _widths([line for _, items in blocks for line in items if isinstance(line, list)])
+    if others:
+        yield "Top pick" + "s" * (out["count"] > 1)
     for n, (row, items) in enumerate(blocks, 1):
         if n == out["count"] + 1:
-            yield "More flights, cheapest first:"
-        yield f"{n}  " + "  ·  ".join(_heading(row, out["currency"]))
+            yield "Other flights"
+        # meta's rows are not picks, and an outbound's price is not the trip's
+        cheapest = n == 1 and "others_total" in out and out["count"] + others > 1 and not row.get("price_estimated")
+        yield f"{n}  " + "  ·  ".join(_heading(row, out["currency"], cheapest))
         yield from (f"   {_pad(line, widths) if isinstance(line, list) else line}" for line in items)
         yield ""
-    rest = out.get("others_total", 0) - (len(blocks) - out["count"])
+    rest = others - (len(blocks) - out["count"])
     if rest > 0:
-        more = f"{rest} more flight{'s' * (rest > 1)}"
+        more = f"{rest} other flight{'s' * (rest > 1)}"
         cheapest = out["others"][0].get("price") if not show and out.get("others") else None
         if show:
             yield f"{more}: a higher --limit shows them"
@@ -184,8 +208,13 @@ def _items(row):
     return items
 
 
-def _heading(row, currency):
+def _heading(row, currency, cheapest=False):
+    """An option's first line; next to its price, why it is a pick."""
     price = f"{currency} {row['price']:.0f}" if row["price"] is not None else "price unknown"
+    if cheapest and row["price"] is not None:
+        price += " (cheapest)"
+    elif row.get("adds"):
+        price += f" (adds {', '.join(name.replace('carry_on', 'carry-on').replace('_', ' ') for name in row['adds'])})"
     if row.get("seller"):
         seller = f"{row['seller']} ({row['site']})" if row.get("site") else row["seller"]
     else:
@@ -197,8 +226,6 @@ def _heading(row, currency):
         held = f"carry-on {BAGS.get(bags['carry_on'], bags['carry_on'])}, checked {BAGS.get(bags['checked'], bags['checked'])}"
     notes = ["separate tickets"] * bool(row.get("self_transfer")) + ["outbound price only"] * bool(
         row.get("price_estimated")) + ["price maybe another seller's"] * bool(row.get("price_other_seller"))
-    if row.get("adds"):
-        notes.append("adds " + ", ".join(name.replace("carry_on", "carry-on").replace("_", " ") for name in row["adds"]))
     return [f"{price}  {row['airlines']}", seller, held, *notes]
 
 

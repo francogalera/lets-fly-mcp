@@ -15,8 +15,8 @@ while [ -L "$self" ]; do
 done
 HERE="$(cd "$(dirname "$self")/.." && pwd)"
 if [ "${1:-}" = help ] && [ $# -gt 1 ]; then set -- "$2" --help; fi
-# Before the tags: a version too damaged to hash can still be replaced or left
-case "${1:-}" in update | rollback) exec python3 -I "$HERE/bin/release.py" "$@" ;; esac
+# Before the tags: a version too damaged to hash can still be replaced, left or taken out
+case "${1:-}" in update | rollback | uninstall) exec python3 -I "$HERE/bin/release.py" "$@" ;; esac
 if [ "${1:-}" = --version ]; then
   here=$(cd "$HERE" && pwd -P)
   case "$here" in
@@ -211,14 +211,19 @@ open_shared() {
   [ -n "$SESSION" ]
 }
 
-# $1 and on: the command. Its stdin is fd 4, which never ends: inside, shared.py ends the command if docker exec dies
+# $1 and on: the command. Its stdin is fd 4, which never ends: inside, shared.py ends the command if docker exec dies.
+# The recorder writes there when it has erased the progress line
 exec_shared() {
   local opts=()
   [ ! -t 1 ] || opts=(-e "COLUMNS=$(tput cols 2>/dev/null || echo 120)")
+  case "$1" in search | dates) [ ! -t 2 ] || opts+=(-e FLIGHTS_PROGRESS=1) ;; esac
   # An MCP client keeps the core's stderr in its log; a terminal would show a failed source as raw JSON
   exec docker exec -i ${opts[@]+"${opts[@]}"} "$SESSION-core" python -I -m letsfly "$@" <&4 \
-    2> >(python3 -I "$HERE/src/letsfly/links.py" record "$LINKS" "$COMMAND-$$" "$ERRORS")
+    2> >(python3 -I "$HERE/src/letsfly/links.py" record "$LINKS" "$COMMAND-$$" "$ERRORS" >&4)
 }
+
+# The progress line of a command that was cut
+erase() { [ ! -t 2 ] || printf '\r\033[K' >&2; }
 
 run_shared() {
   local rc fifo
@@ -230,7 +235,7 @@ run_shared() {
     find_shared || open_shared || exit 1
     exec_shared "$@" &
     child=$!
-    trap 'kill -TERM "$child" 2>/dev/null || true; exit 130' TERM INT HUP
+    trap 'kill -TERM "$child" 2>/dev/null || true; erase; exit 130' TERM INT HUP
     rc=0
     wait "$child" || rc=$?
     # shared.py's ENDING: the core was about to end and ran nothing
@@ -238,6 +243,7 @@ run_shared() {
   done
   # A command exits with 0, 1 or 2: any other code is docker's, as 137 when it is killed
   if [ "$rc" -gt 2 ] || { [ "$rc" != 0 ] && [ -z "$(docker ps -q --filter "name=^$SESSION-core\$")" ]; }; then
+    erase
     echo "flights: the command was cut short; run it again" >&2
     rc=1
   fi
@@ -256,6 +262,7 @@ case "$1" in
     "$HERE/tests/bash32.sh" "$IMAGE" "$BASH32"
     python3 -I "$HERE/tests/host_export.py" "$HERE/bin/release.py"
     python3 -I "$HERE/tests/host_shared.py" "$HERE"
+    python3 -I "$HERE/tests/host_progress.py" "$HERE"
     exec "$HERE/tests/run.sh" "$IMAGE" "$@"
     ;;
 esac

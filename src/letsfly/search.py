@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from letsfly import decode, models, page, params, tfs
+from letsfly import decode, models, page, params, progress, tfs
 from letsfly.client import SearchError, SearchRejected, SearchUnreadable
 from letsfly.errors import FlightsError
 
@@ -292,15 +292,18 @@ class _Health:
 
 def dates(search, days, stays=(None,)):
     """Cheapest price per departure day and stay (None: one way), one page each: ([(day, return day or None, price)],
-    days with a page that failed)."""
+    days with no price and a page that failed, how many have a price and a page that failed)."""
     if len(days) > MAX_DATES:
         raise models.ValidationError(
             f"The range has {len(days)} dates and the limit is {MAX_DATES}: each date costs a whole Google page",
             "end_date", f"Split the range into searches of {MAX_DATES} dates or fewer")
     health = _Health(threading.Lock())
     pairs = [(day, stay) for stay in stays for day in days]
-    outcomes = list(POOL.map(lambda pair: _price_day(search, *pair, health), pairs))
-    return _collect(outcomes, len(pairs), health.skipped, "dates" if len(stays) == 1 else "pages")
+    what, outcomes = "dates" if len(stays) == 1 else "pages", []
+    for outcome in POOL.map(lambda pair: _price_day(search, *pair, health), pairs):
+        outcomes.append(outcome)
+        progress.step(f"Google Flights: {len(outcomes)} of {len(pairs)} {what}")
+    return _collect(outcomes, len(pairs), health.skipped, what)
 
 
 def _price_day(search, day, trip_days, health):
@@ -377,4 +380,6 @@ def _collect(outcomes, total, skipped, what="dates"):
         raise (SearchUnreadable if blocked else SearchError)(
             f"No price for any of the {total} {what}, and {len(failed)} of the {len(attempted)} tried did not load: "
             f"the {loaded} that loaded are too few to say there are no flights. Why: {why}")
-    return results, sorted({day.day for day in outcomes if day.failure})
+    # Every day with a failure: one skipped was not attempted, and is as unknown
+    priced, unread = {day for day, _, _ in results}, {day.day for day in outcomes if day.failure}
+    return results, sorted(unread - priced), len(unread & priced)
