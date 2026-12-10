@@ -3,6 +3,8 @@
 # Commands, security and links: README.md.
 set -euo pipefail
 
+# GitHub puts the release's tag here in the tar that flights update downloads, as .gitattributes asks
+RELEASE='$Format:%(describe:tags=true,match=v*)$'
 # Clients on macOS start servers without the shell's PATH, and Docker Desktop and Homebrew live outside the default
 PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.docker/bin"
 # macOS has bash 3.2, no sha256sum, and readlink -f only since 12.3
@@ -12,8 +14,23 @@ while [ -L "$self" ]; do
   case "$link" in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
 done
 HERE="$(cd "$(dirname "$self")/.." && pwd)"
+if [ "${1:-}" = help ] && [ $# -gt 1 ]; then set -- "$2" --help; fi
 # Before the tags: a version too damaged to hash can still be replaced or left
 case "${1:-}" in update | rollback) exec python3 -I "$HERE/bin/release.py" "$@" ;; esac
+if [ "${1:-}" = --version ]; then
+  here=$(cd "$HERE" && pwd -P)
+  case "$here" in
+    */flights/releases/*)
+      case "$RELEASE" in v*) echo "flights $RELEASE (${here##*/})" ;; *) echo "flights ${here##*/}" ;; esac
+      ;;
+    *) echo "flights $(git -C "$HERE" describe --tags --always --dirty 2>/dev/null || echo unknown), a checkout" ;;
+  esac
+  exit
+fi
+# Help and mistyped commands end here, before Docker: 10 is cli.py's GO_ON
+rc=0
+python3 -I "$HERE/src/letsfly/cli.py" "$@" || rc=$?
+[ "$rc" = 10 ] || exit "$rc"
 if command -v sha256sum >/dev/null; then SHA=(sha256sum); else SHA=(shasum -a 256); fi
 # Tags follow the content: if something changed and was not rebuilt, startup says so
 IMAGE="lets-fly-core:$(cd "$HERE" && find src/letsfly docker -type f ! -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z |
@@ -30,30 +47,6 @@ SESSION="flights-$$-$RANDOM"
 PROXY=http://proxy:3128
 # bash as macOS ships it, for the tests
 BASH32=bash@sha256:b6252c62fc86114f93f02104a486c71e6569371d95950ea7479a2ffd6b47f16a
-
-usage() {
-  cat <<'USAGE'
-usage: flights COMMAND [ARGS]
-
-  search ORIGIN DESTINATION DATE [RETURN]               flights on one date from every seller, cheapest first
-  search ORIGIN DESTINATION MONTHS [--stay DAYS]        every date of the whole months (mar, mar-apr); --stay 14 or 14-21 for round trips
-  dates ORIGIN DESTINATION START END [--stay DAYS]      lowest price per departure date; --stay 14 or 14-21 for round trips
-  airports QUERY                                        airports by code, city or name
-  meta ORIGIN DESTINATION DATE [RETURN]                 development: the metasearch alone for one trip (spends 1 search)
-  audit [filters]                                       live data checks: pair prices, dates, a burst, the filters
-  mcp                                                   the MCP server over stdio, for the flights agent
-  links                                                 the link server, which runs as a service of the user
-  update [--from PATH]                                  install the latest release, or a checkout to try it
-  rollback                                              back to the previous version, without building
-  build                                                 rebuild both images after changing src/ or docker/
-  image                                                 tag of the core image
-  images                                                tags of both images
-  test                                                  offline tests in the image, this script on bash 3.2, --from with git
-  selftest [--no-filters]                               live check: searches, filters, MCP, network blocking, cleanup
-
-search, dates, airports and meta take --json (the reply as the agent gets it); COMMAND --help shows the rest.
-USAGE
-}
 
 build() {
   docker pull -q "$BASH32" >/dev/null
@@ -152,7 +145,7 @@ run_core() {
     # The MCP client keeps the core's stderr in its log; a terminal would show a failed source as raw JSON
     record+=("$ERRORS")
     if [ -t 1 ]; then
-      opts=(-e "COLUMNS=$(tput cols 2>/dev/null || echo 120)" -e FORCE_COLOR=1)
+      opts=(-e "COLUMNS=$(tput cols 2>/dev/null || echo 120)")
     fi
   fi
   exec docker run --rm --init --pull never ${opts[@]+"${opts[@]}"} --name "$SESSION-core" --label "flights.pid=$$" \
@@ -162,7 +155,7 @@ run_core() {
     "$IMAGE" "$@" 2> >(python3 -I "$HERE/src/letsfly/links.py" record "${record[@]}")
 }
 
-case "${1:-}" in
+case "$1" in
   build) build; exit ;;
   links) exec python3 -I "$HERE/src/letsfly/links.py" serve "$LINKS" ;;
   image) echo "$IMAGE"; exit ;;
@@ -174,7 +167,6 @@ case "${1:-}" in
     python3 -I "$HERE/tests/host_export.py" "$HERE/bin/release.py"
     exec "$HERE/tests/run.sh" "$IMAGE" "$@"
     ;;
-  "" | -h | --help | help) usage; exit ;;
 esac
 
 COMMAND=$1

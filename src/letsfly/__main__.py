@@ -1,52 +1,25 @@
 """The flights terminal: the same searches as the MCP, as text or JSON."""
-import argparse
 import json
 import re
 import sys
 from datetime import date, datetime, timedelta
 
-from letsfly import audit, models, tools
+from letsfly import audit, cli, errors, models, tools
 
 
 def main():
-    cli = argparse.ArgumentParser(prog="flights", description="Searches flights on Google Flights and a metasearch.")
-    sub = cli.add_subparsers(dest="command", required=True)
-    f = sub.add_parser("search", help="flights on one date, with an optional return, or on the cheapest dates of months")
-    f.add_argument("origin"), f.add_argument("destination")
-    f.add_argument("date", help="YYYY-MM-DD, or months: mar, or mar-apr, each the next one to come")
-    f.add_argument("return_date", nargs="?")
-    f.add_argument("--limit", type=int, metavar="N", help="also show the next N cheapest flights; with --json, the "
-                                                         "lines in others, 3 by default")
-    f.add_argument("--stay", type=_stay, metavar="DAYS", help="with months: round trips of DAYS, 14 or 14-21")
-    f.add_argument("--dates", type=_count, metavar="N", help="with months: how many of the cheapest dates to search, 3 "
-                                                              "by default")
-    d = sub.add_parser("dates", help="lowest price per departure date in a range")
-    d.add_argument("origin"), d.add_argument("destination"), d.add_argument("start_date"), d.add_argument("end_date")
-    d.add_argument("--stay", type=_stay, metavar="DAYS",
-                   help="round trips of DAYS, 14 or 14-21; without it, one way")
-    d.add_argument("--limit", type=int, default=10)
-    a = sub.add_parser("airports", help="finds airports by code or name")
-    a.add_argument("query")
-    m = sub.add_parser("meta", help="development: the metasearch alone for one trip (spends 1 search)")
-    m.add_argument("origin"), m.add_argument("destination"), m.add_argument("date")
-    m.add_argument("return_date", nargs="?")
-    m.add_argument("--limit", type=int, default=5)
-    u = sub.add_parser("audit", help="live checks of the data against Google: pair prices, dates, a burst, the filters")
-    u.add_argument("only", nargs="?", choices=["filters"], help="only whether Google honors the filters")
-    for p in (f, d, a, m):
-        p.add_argument("--json", action="store_true", help="the reply exactly as the agent gets it")
-    args = vars(cli.parse_args())
+    args = vars(cli.parse(sys.argv[1:]))
     if args["command"] == "audit":
         return audit.main(args["only"])
     command, as_json = args.pop("command"), args.pop("json")
     before, tools.ROWS = tools.ROWS, not as_json
     try:
-        return _run(f, command, args, as_json)
+        return _run(command, args, as_json)
     finally:
         tools.ROWS = before
 
 
-def _run(f, command, args, as_json):
+def _run(command, args, as_json):
     show = 0
     if command == "search":
         # One more row than shown gives the price the line about the rest quotes
@@ -54,20 +27,17 @@ def _run(f, command, args, as_json):
         args["limit"] = 3 if as_json and args["limit"] is None else max(show, 1)
     if command == "search":
         months, stay, count = _months(args["date"]), args.pop("stay"), args.pop("dates")
-        if months and args["return_date"]:
-            f.error("months take no RETURN: --stay sets the length of the trip")
         if months:
             return _by_months(args, months, stay or (None, None), count or 3, as_json, show)
-        if stay or count:
-            f.error("--stay and --dates go with months, for example: mar-apr --stay 14")
     if command == "dates":
         args["trip_days"], args["max_trip_days"] = args.pop("stay") or (None, None)
     out = {"search": tools.search_flights, "dates": tools.cheapest_dates, "airports": tools.find_airports,
            "meta": tools.meta_flights}[command](**args)
     if as_json:
         print(json.dumps(out, ensure_ascii=False, indent=1))
-        return
-    print("\n".join(_text(command, out, args, show=show)))
+    else:
+        _show(command, out, args, show)
+    return errors.exit_code(out)
 
 
 def _by_months(args, months, stay, count, as_json, show):
@@ -77,27 +47,55 @@ def _by_months(args, months, stay, count, as_json, show):
     rows = sweep.get("dates", [])
     replies = [tools.search_flights(origin, destination, row["date"], row.get("return"), limit=args["limit"])
                for row in rows]
+    codes = [errors.exit_code(reply) for reply in replies]
+    # One date that answered is an answer, as a search is with one source down
+    code = errors.exit_code(sweep) or (codes[0] if codes and all(codes) else 0)
     if as_json:
         print(json.dumps({"dates": sweep, "searches": replies}, ensure_ascii=False, indent=1))
-        return
+        return code
     if not rows:
-        print("\n".join(_text("dates", sweep, args)))
-        return
+        _show("dates", sweep, args, show)
+        return code
     widths = _widths([line for reply in replies if "flights" in reply for _, items in _blocks(reply, show)
                       for line in items if isinstance(line, list)])
     lines = []
-    for row, reply in zip(rows, replies):
-        lines += [_day(row["date"]) + (f" → {_day(row['return'])}" if row.get("return") else ""), "",
-                  *_text("search", reply, args, widths, show), ""]
-    print("\n".join(lines + list(_notes(sweep))).rstrip())
+    for row, reply, failed in zip(rows, replies, codes):
+        when = _day(row["date"]) + (f" → {_day(row['return'])}" if row.get("return") else "")
+        if failed:
+            _complain(reply["error"], f"{when}: ")
+        else:
+            lines += [when, "", *_text("search", reply, args, widths, show), ""]
+    if lines:
+        print("\n".join(lines + list(_notes(sweep))).rstrip())
+    return code
+
+
+def _show(command, out, args, show):
+    if errors.exit_code(out):
+        _complain(out["error"])
+    else:
+        print("\n".join(_text(command, out, args, show=show)))
+
+
+def _complain(error, where=""):
+    """What failed and how to go on, a line each on stderr."""
+    message, hint = _words(error["message"]), _words(error.get("hint", ""))
+    if error["type"] == "internal":
+        message, hint = f"this is a bug: {message}", f"Report it at {cli.ISSUES}"
+    elif error["type"] == "city_code":
+        hint = f"Its airports: {hint}"
+    print("\n".join([f"flights: {where}{message}"] + [hint] * bool(hint)), file=sys.stderr)
+
+
+def _words(text):
+    """An error's text on one line, with the terminal's words for the tools and parameters it names."""
+    return re.sub(r"\w+", lambda word: WORDS.get(word[0], word[0]), " ".join(text.split()))
 
 
 def _text(command, out, args, widths=None, show=0):
-    """The lines a reply prints: one line when it found nothing, an error as JSON, else its rows and footer."""
-    if out.get("error", {}).get("type") in NOTHING:
-        return [". ".join(filter(None, (out["error"]["message"], out["error"].get("hint"))))]
+    """The lines a reply prints: one line when it found nothing, else its rows and footer."""
     if "error" in out:
-        return [json.dumps(out, ensure_ascii=False, indent=1)]
+        return [". ".join(filter(None, map(_words, (out["error"]["message"], out["error"].get("hint", "")))))]
     if command == "airports" and not out["airports"]:
         return [f"No airport matches '{args['query']}'"]
     if command == "dates" and not out["dates"]:
@@ -129,9 +127,9 @@ def _notes(out):
         yield f"Some sellers only, so a cheaper fare may be missing{back}"
 
 
-NOTHING = ("no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out")
+WORDS = {"find_airports": "'flights airports'", "search_flights": "'flights search'", "cheapest_dates": "'flights dates'",
+         "max_trip_days": "the longest --stay", "trip_days": "--stay", "return_date": "return date"}
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 GOOGLE = "Google Flights (the link lists where to buy)"
 BAGS = {0: "no", 1: "yes", None: "not reported"}
 
@@ -226,7 +224,7 @@ def _leg(label, leg):
 def _day(text):
     """YYYY-MM-DD as Tue 02 Mar, the same in any locale."""
     day = datetime.strptime(text, "%Y-%m-%d")
-    return f"{DAYS[day.weekday()]} {day.day:02d} {MONTHS[day.month - 1]}"
+    return f"{DAYS[day.weekday()]} {day.day:02d} {cli.MONTHS[day.month - 1]}"
 
 
 def _widths(lines):
@@ -260,33 +258,18 @@ def _dates(out):
     yield ""
 
 
-def _count(text):
-    if not text.isdigit() or int(text) < 1:
-        raise argparse.ArgumentTypeError(f"'{text}' is not a number of dates: 1 or more")
-    return int(text)
-
-
 def _months(text):
     """mar or mar-apr as its first and last day, YYYY-MM-DD, each month the next one to come: the current one starts
     today, and a range past December ends in the next year. None when text is not months."""
-    found = re.fullmatch(r"([a-z]{3})(?:-([a-z]{3}))?", text.lower())
-    names = [m.lower() for m in MONTHS]
-    if not found or any(m and m not in names for m in found.groups()):
+    named = cli.months(text)
+    if not named:
         return None
+    first, last = named
     today = models.today()
-    first, last = (names.index(m) + 1 for m in (found[1], found[2] or found[1]))
     start = date(today.year + (first < today.month), first, 1)
     end_year = start.year + (last < first)
     end = date(end_year + (last == 12), last % 12 + 1, 1) - timedelta(days=1)
     return max(start, today).isoformat(), end.isoformat()
-
-
-def _stay(text):
-    """--stay 14 or 14-21 as (trip_days, max_trip_days)."""
-    found = re.fullmatch(r"([1-9]\d*)(?:-([1-9]\d*))?", text)
-    if not found or (found[2] and int(found[2]) < int(found[1])):
-        raise argparse.ArgumentTypeError(f"'{text}' is not a stay: days, for example 14 or 14-21")
-    return int(found[1]), int(found[2]) if found[2] else None
 
 
 def _airports(out):
@@ -297,4 +280,4 @@ def _airports(out):
 TEXT = {"search": _flights, "dates": _dates, "airports": _airports, "meta": _flights}
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

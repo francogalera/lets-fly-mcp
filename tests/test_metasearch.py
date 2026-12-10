@@ -3,6 +3,7 @@ the budget and the proxy's shared count, the dates over GraphQL, and the two too
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import threading
 import unicodedata
@@ -755,7 +756,7 @@ class Terminal(Base):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "argv", ["flights", *argv]), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
-            __main__.main()
+            self.code = __main__.main()
         self.err = err.getvalue()
         return out.getvalue()
 
@@ -817,16 +818,78 @@ class Terminal(Base):
                                           "1 stop: JFK/LGA 2h50 overnight airport change  AR1300 DL2100")
         self.assertEqual(printed[at + 3:], ["", "1 more flight from USD 980: --limit 5 shows it", "2 options · USD for 1 adult"])
 
-    def test_nothing_found_on_search_is_one_line_and_other_errors_stay_json(self):
+    def test_nothing_found_on_search_is_one_line(self):
         for kind in ("no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out"):
             with self.subTest(kind):
                 reply = {"error": {"type": kind, "message": "Google has no flights from EZE to BOS on 2026-12-10",
                                    "param": "date", "hint": "Try nearby dates"}}
                 printed = self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10")
                 self.assertEqual(printed, ["Google has no flights from EZE to BOS on 2026-12-10. Try nearby dates"])
-        failed = {"error": {"type": "google_timeout", "message": "Google did not answer"}}
-        printed = self.replied("search_flights", failed, "search", "EZE", "BOS", "2026-12-10")
-        self.assertEqual(json.loads("\n".join(printed)), failed)
+        reply["error"]["hint"] = "Try another return_date with search_flights, or nearby dates with cheapest_dates"
+        self.assertEqual(self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10"),
+                         ["Google has no flights from EZE to BOS on 2026-12-10. Try another return date with "
+                          "'flights search', or nearby dates with 'flights dates'"])
+
+    BAD_INPUT = (("search", "XXQ", "MAD", "2027-03-01"), ("search", "BUE", "MAD", "2027-03-01"),
+                 ("search", "EZE", "MAD", "03/01/2027"), ("search", "EZE", "MAD", "2026-01-01"),
+                 ("search", "EZE", "EZE", "2027-03-01"), ("search", "EZE", "MAD", "mar-jun"),
+                 ("dates", "EZE", "MAD", "2027-03-01", "2027-03-20", "--stay", "14-30"), ("meta", "XXQ", "MAD", "2027-03-01"))
+
+    def test_error_text_goes_to_stderr_in_the_words_of_the_terminal(self):
+        cases = ((("search", "XXQ", "MAD", "2027-03-01"), ["flights: No airport has the code 'XXQ'",
+                  "'flights airports' finds the code by city or airport name"]),
+                 (("search", "BUE", "MAD", "2027-03-01"), ["flights: 'BUE' is the city code of Buenos Aires, not an "
+                  "airport: search its airports", "Its airports: EZE,AEP"]),
+                 (("search", "EZE", "MAD", "03/01/2027"), ["flights: '03/01/2027' is not a date: YYYY-MM-DD"]),
+                 (("dates", "EZE", "MAD", "2027-03-01", "2027-03-20", "--stay", "14-30"),
+                  ["flights: The stays from 14 to 30 days are 17 and the limit is 8: each stay costs a page per date",
+                   "Set the longest --stay to 21 or less"]))
+        for argv, lines in cases:
+            with self.subTest(argv):
+                self.assertEqual((self.terminal(*argv), self.err.splitlines()), ("", lines))
+
+    def test_error_text_of_a_bug_is_two_lines_and_asks_to_report_it(self):
+        bug = {"error": {"type": "internal", "message": "ValueError: first\nsecond", "cause": "KeyError: 'x'"}}
+        self.assertEqual(self.replied("search_flights", bug, "search", "EZE", "BOS", "2026-12-10"), [])
+        self.assertEqual(self.err.splitlines(), ["flights: this is a bug: ValueError: first second",
+                                                 "Report it at https://github.com/francogalera/lets-fly-mcp/issues"])
+
+    def test_error_text_leaves_json_as_the_agent_gets_it(self):
+        printed = json.loads(self.terminal("search", "XXQ", "MAD", "2027-03-01", "--json"))
+        self.assertEqual(printed, {"error": {"type": "unknown_airport", "message": "No airport has the code 'XXQ'",
+                                             "param": "origin",
+                                             "hint": "find_airports finds the code by city or airport name"}})
+        self.assertEqual(self.err, "")
+
+    def test_exit_code_is_2_for_an_input_no_source_can_search(self):
+        for argv in self.BAD_INPUT:
+            for flags in ((), ("--json",)):
+                with self.subTest(argv, flags=flags):
+                    self.terminal(*argv, *flags)
+                    self.assertEqual(self.code, 2)
+
+    def test_exit_code_is_1_for_a_source_that_failed_and_for_a_bug(self):
+        for kind in ("google", "google_timeout", "google_page", "metasearch_blocked", "internal"):
+            for flags in ((), ("--json",)):
+                with self.subTest(kind, flags=flags):
+                    self.replied("search_flights", {"error": {"type": kind, "message": "It failed"}}, "search", "EZE",
+                                 "BOS", "2026-12-10", *flags)
+                    self.assertEqual(self.code, 1)
+
+    def test_exit_code_is_0_for_an_answer_and_for_nothing_found(self):
+        empty = {"error": {"type": "no_flights", "message": "Google has no flights"}}
+        for reply in (ONE_ROW, empty):
+            for flags in ((), ("--json",)):
+                with self.subTest(reply, flags=flags):
+                    self.replied("search_flights", reply, "search", "EZE", "BOS", "2026-12-10", *flags)
+                    self.assertEqual(self.code, 0)
+        self.terminal("airports", "zzzzqq")
+        self.assertEqual(self.code, 0)
+
+    def test_exit_code_reaches_the_shell(self):
+        ran = subprocess.run([sys.executable, "-I", "-m", "letsfly", "search", "XXQ", "MAD", "2027-03-01"],
+                             capture_output=True)
+        self.assertEqual(ran.returncode, 2)
 
     def test_nothing_found_on_dates_is_one_line_plus_the_dates_it_could_not_load(self):
         # The note a live sweep with no fares returns, as measured on 2026-12-09
@@ -895,14 +958,53 @@ class Terminal(Base):
         self.assertEqual(printed[at + 3], "   Out   Tue 09 Mar  05:50 EZE → 08:30 BOS +1  26h42  1 stop: SCL 10h00  JA709")
         self.assertIn("1 option · USD for 1 adult", printed[at:])
 
+    MONTH = {"currency": "USD", "count": 2, "sellers": "all", "all_sellers_in": 0, "cost": 2, "dates": [
+        {"date": "2027-03-02", "price": 640.0}, {"date": "2027-03-09", "price": 655.0}]}
+    LATE = {"error": {"type": "google_timeout", "message": "Google did not answer", "hint": "Retry in a minute"}}
+
+    def month(self, *replies, flags=(), sweep=MONTH):
+        with mock.patch.object(tools, "cheapest_dates", return_value=sweep), \
+                mock.patch.object(tools, "search_flights", side_effect=replies):
+            return self.terminal("search", "EZE", "BOS", "mar", "--dates", "2", *flags)
+
+    def test_month_search_failure_of_one_date_is_told_and_the_other_still_answers(self):
+        for replies in ((ONE_ROW, self.LATE), (self.LATE, ONE_ROW)):
+            with self.subTest(replies):
+                printed = self.month(*replies)
+                failed = "Tue 09 Mar" if replies[1] is self.LATE else "Tue 02 Mar"
+                self.assertEqual(self.code, 0)
+                self.assertIn("1 option · USD for 1 adult", printed)
+                self.assertNotIn(failed, printed)
+                self.assertEqual(self.err.splitlines(), [f"flights: {failed}: Google did not answer", "Retry in a minute"])
+                replied = json.loads(self.month(*replies, flags=("--json",)))
+                self.assertEqual((self.code, replied["searches"]), (0, list(replies)))
+
+    def test_month_search_failure_of_every_date_or_of_the_sweep_is_a_failure(self):
+        late_bad = {"error": {"type": "invalid_request", "message": "That day is over"}}
+        for flags in ((), ("--json",)):
+            for replies, sweep, code in (((self.LATE, self.LATE), self.MONTH, 1), ((late_bad, self.LATE), self.MONTH, 2),
+                                         ((), self.LATE, 1)):
+                with self.subTest(replies, flags=flags):
+                    printed = self.month(*replies, flags=flags, sweep=sweep)
+                    self.assertEqual(self.code, code)
+                    if not flags:
+                        self.assertEqual(printed, "")
+                        self.assertIn("Google did not answer", self.err)
+
+    def test_month_search_failure_is_not_a_date_without_flights(self):
+        none = {"error": {"type": "no_flights", "message": "Google has no flights", "hint": "Try nearby dates"}}
+        printed = self.month(none, self.LATE)
+        self.assertEqual(self.code, 0)
+        self.assertIn("Google has no flights. Try nearby dates", printed)
+
     def test_month_search_takes_no_return_and_the_month_flags_take_months(self):
         for argv in (["mar", "2027-04-01"], ["2027-03-01", "--stay", "14"], ["2027-03-01", "--dates", "2"]):
             with self.subTest(argv), self.assertRaises(SystemExit):
                 self.terminal("search", "EZE", "BOS", *argv)
 
     def test_month_search_over_93_days_says_how_to_split_it(self):
-        printed = json.loads(self.terminal("search", "EZE", "BOS", "mar-jun"))
-        self.assertEqual(printed["error"]["hint"], "Split the range into searches of 93 dates or fewer")
+        self.assertEqual(self.terminal("search", "EZE", "BOS", "mar-jun"), "")
+        self.assertEqual(self.err.splitlines()[-1], "Split the range into searches of 93 dates or fewer")
 
     def test_block_other_times_and_others_stay_lines_in_json_after_a_text_search(self):
         from test_decode import GLUED, NIGHT, REGIONAL

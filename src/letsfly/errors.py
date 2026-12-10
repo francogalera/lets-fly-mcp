@@ -10,6 +10,9 @@ Kind = Literal["internal", "invalid_arguments", "unknown_tool", "unknown_airport
                "metasearch", "metasearch_timeout", "metasearch_connection", "metasearch_certificate", "metasearch_http",
                "metasearch_page", "metasearch_blocked", "metasearch_challenge"]
 
+NOTHING = ("no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out")
+BAD_INPUT = ("invalid_arguments", "invalid_input", "invalid_request", "unknown_airport", "city_code", "google_rejected")
+
 
 class Error(TypedDict):
     type: Annotated[Kind, "What failed; internal is a bug in the tool"]
@@ -68,3 +71,12 @@ def result(e: Exception) -> Failure:
     if out["error"]["type"] == "internal":
         traceback.print_exception(e, file=sys.stderr)
     return out
+
+
+def exit_code(reply) -> int:
+    """What the terminal exits with for a tool's reply: 2 when the request has to change, 1 when a source or this
+    code failed, and 0 otherwise, since finding nothing is an answer."""
+    kind = reply.get("error", {}).get("type")
+    if kind is None or kind in NOTHING:
+        return 0
+    return 2 if kind in BAD_INPUT else 1
