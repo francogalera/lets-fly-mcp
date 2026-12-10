@@ -4,7 +4,7 @@ import re
 import sys
 from datetime import date, datetime, timedelta
 
-from letsfly import audit, cli, errors, models, shared, tools
+from letsfly import audit, cli, errors, models, progress, shared, tools
 
 
 def main():
@@ -35,6 +35,7 @@ def _run(command, args, as_json):
         args["trip_days"], args["max_trip_days"] = args.pop("stay") or (None, None)
     out = {"search": tools.search_flights, "dates": tools.cheapest_dates, "airports": tools.find_airports,
            "meta": tools.meta_flights}[command](**args)
+    progress.done()
     if as_json:
         print(json.dumps(out, ensure_ascii=False, indent=1))
     else:
@@ -49,6 +50,7 @@ def _by_months(args, months, stay, count, as_json, show):
     rows = sweep.get("dates", [])
     replies = [tools.search_flights(origin, destination, row["date"], row.get("return"), limit=args["limit"])
                for row in rows]
+    progress.done()
     codes = [errors.exit_code(reply) for reply in replies]
     # One date that answered is an answer, as a search is with one source down
     code = errors.exit_code(sweep) or (codes[0] if codes and all(codes) else 0)

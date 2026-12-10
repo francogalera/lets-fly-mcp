@@ -9,6 +9,8 @@ import time
 import unittest
 
 KEEP = "from letsfly import shared; shared.keep({idle}, {path!r}, 0.02, {lease})"
+DONE = ("import time; from letsfly import progress, shared; progress.ON = True; shared.enter({path!r}); progress.step('1 of 2'); "
+        "start = time.monotonic(); progress.done(); print(time.monotonic() - start)")
 COMMAND = "import time; from letsfly import shared; shared.enter({path!r}); print('in', flush=True); time.sleep({for_s})"
 
 
@@ -85,6 +87,25 @@ class Shared(unittest.TestCase):
         command.stdin.close()
         self.assertEqual(command.wait(5), 130)
         command.stdin = None
+
+    def done(self, answer):
+        """Seconds a command takes to go on after it asks for its step to be erased, and what it said."""
+        process = subprocess.Popen([sys.executable, "-I", "-c", DONE.format(path=self.path)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (process.kill(), process.communicate()))
+        said = process.stderr.readline(), process.stderr.readline()
+        if answer:
+            process.stdin.write("\n")
+            process.stdin.flush()
+        return float(process.stdout.readline()), said
+
+    def test_progress_waits_for_the_line_to_be_gone(self):
+        seconds, said = self.done(answer=True)
+        self.assertEqual(said, ("STEP 1 of 2\n", "STEP \n"))
+        self.assertLess(seconds, 0.9)
+
+    def test_progress_gives_up_on_a_terminal_that_does_not_answer(self):
+        self.assertGreaterEqual(self.done(answer=False)[0], 1)
 
     def test_shared_command_killed_does_not_hold_the_container(self):
         keeper, command = self.keep(60), self.command()

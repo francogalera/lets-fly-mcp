@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from letsfly import decode, models, page, params, tfs
+from letsfly import decode, models, page, params, progress, tfs
 from letsfly.client import SearchError, SearchRejected, SearchUnreadable
 from letsfly.errors import FlightsError
 
@@ -299,8 +299,11 @@ def dates(search, days, stays=(None,)):
             "end_date", f"Split the range into searches of {MAX_DATES} dates or fewer")
     health = _Health(threading.Lock())
     pairs = [(day, stay) for stay in stays for day in days]
-    outcomes = list(POOL.map(lambda pair: _price_day(search, *pair, health), pairs))
-    return _collect(outcomes, len(pairs), health.skipped, "dates" if len(stays) == 1 else "pages")
+    what, outcomes = "dates" if len(stays) == 1 else "pages", []
+    for outcome in POOL.map(lambda pair: _price_day(search, *pair, health), pairs):
+        outcomes.append(outcome)
+        progress.step(f"Google Flights: {len(outcomes)} of {len(pairs)} {what}")
+    return _collect(outcomes, len(pairs), health.skipped, what)
 
 
 def _price_day(search, day, trip_days, health):

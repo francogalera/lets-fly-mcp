@@ -4,11 +4,12 @@ import contextlib
 import io
 import json
 import unittest
+from unittest import mock
 
 import fake_metasearch as fake
 from fake_pages import days, leg, page, row
 from test_decode import GLUED, NIGHT, REGIONAL
-from letsfly import client, decode, fares, links, params, search, tools
+from letsfly import client, decode, fares, links, params, progress, search, tools
 from test_metasearch import Base
 
 DAY = "2027-03-05"
@@ -253,6 +254,41 @@ class Joined(Base):
         outcomes = [search._Day("2027-03-01", price=("2027-03-01", None, 100)), search._Day("2027-03-02"),
                     search._Day("2027-03-03", attempted=False, failure="skipped after repeated blocked pages")]
         self.assertEqual(search._collect(outcomes, 3, 1)[1:], (["2027-03-03"], 0))
+
+    def steps(self, tool, *args, **arguments):
+        """What the terminal's line says while tool runs."""
+        with mock.patch.object(progress, "step") as step:
+            tool(*args, **arguments)
+        return [call.args[0] for call in step.call_args_list]
+
+    def test_steps_of_a_search(self):
+        self.serve(fake.Session(meta_one_way()))
+        self.assertEqual(self.steps(self.search), [f"{DAY}: asking Google Flights and every seller",
+                                                   f"{DAY}: waiting for the sellers"])
+
+    def test_steps_of_a_search_do_not_say_that_google_answered_when_it_failed(self):
+        def down(url):
+            raise client.SearchTimeout("simulated")
+        client.fetch = down
+        self.serve(fake.Session(meta_one_way()))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse([step for step in self.steps(self.search) if "answered" in step])
+
+    def test_steps_of_a_search_of_google_alone_wait_for_nobody_else(self):
+        self.assertEqual(self.steps(self.search, currency="ARS"), [f"{DAY}: asking Google Flights"])
+
+    def test_steps_of_the_dates_count_googles_then_the_ones_searched_live(self):
+        self.sweep_by_trip({})
+        self.serve(ByDay({}, graph={"cheapflights": []}))
+        self.assertEqual(self.steps(tools.cheapest_dates, "AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7),
+                         ["Google Flights: 1 of 2 dates", "Google Flights: 2 of 2 dates",
+                          "Every seller: date 1 of 2", "Every seller: date 2 of 2"])
+
+    def test_steps_of_the_dates_with_several_stays_count_pages(self):
+        self.sweep_by_trip({})
+        steps = self.steps(tools.cheapest_dates, "AEP", "MDZ", "2027-03-01", "2027-03-01", trip_days=7, max_trip_days=8,
+                           currency="ARS")
+        self.assertEqual(steps, ["Google Flights: 1 of 2 pages", "Google Flights: 2 of 2 pages"])
 
     def test_dates_sweep_every_stay_of_a_range(self):
         prices = {("2027-03-01", "2027-03-08"): 100, ("2027-03-01", "2027-03-09"): 95,
