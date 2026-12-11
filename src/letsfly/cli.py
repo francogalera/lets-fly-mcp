@@ -14,9 +14,9 @@ MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 
 GROUPS = (
     ("commands", (
-        ("search ORIGIN DESTINATION DATE [RETURN]", "flights on a date, or a round trip, from every seller"),
-        ("search ORIGIN DESTINATION MONTHS [--stay DAYS]", "flights on the cheapest dates of whole months (mar, mar-apr)"),
-        ("dates ORIGIN DESTINATION START END [--stay DAYS]", "lowest price per departure date"),
+        ("search ORIGIN DESTINATION DATE [RETURN]", "flights from airlines and agencies, one way or round trip"),
+        ("dates ORIGIN DESTINATION MONTHS [--stay DAYS]", "the cheapest dates of whole months (mar, mar-apr); --details 2 adds the flights of 2"),
+        ("dates ORIGIN DESTINATION START END [--stay DAYS]", "the same from one day to another"),
         ("airports QUERY", "airports by code, city or name"),
         ("stop", "stop the container the searches share, which stops by itself after 15 minutes without one"),
         ("update [--from PATH]", "install the latest release, or a checkout to try it"),
@@ -49,7 +49,8 @@ def _announce(args):
     searched in order (params.date_search), which a script hears about too."""
     if args.command not in ("search", "dates", "airports", "meta"):
         return
-    days = _days(args.start_date, args.end_date) if args.command == "dates" else None
+    named = months(args.start_date) if args.command == "dates" else None
+    days = _days(args.start_date, args.end_date) if args.command == "dates" and not named else None
     if days and days[0] > days[1]:
         # It starts today at the earliest
         days = max(days[1], min(date.today(), days[0])), days[0]
@@ -59,12 +60,12 @@ def _announce(args):
     if args.command == "airports":
         line = f"Searching airports for {args.query}"
     elif args.command == "dates":
-        start, end = [f"{day:%d} {MONTHS[day.month - 1]}" for day in days] if days else (args.start_date, args.end_date)
+        if named:
+            start, end = (MONTHS[month - 1] for month in named)
+        else:
+            start, end = [f"{day:%d} {MONTHS[day.month - 1]}" for day in days] if days else (args.start_date, args.end_date)
         some = args.limit > 0 and not (days and (days[1] - days[0]).days < args.limit)
-        line = _sweep(args, f"from {start} to {end}", args.limit if some else None)
-    elif months(args.date):
-        first, last = (MONTHS[month - 1] for month in months(args.date))
-        line = _sweep(args, f"in {first}" if first == last else f"from {first} to {last}", args.dates or 3)
+        line = _sweep(args, f"in {start}" if named and start == end else f"from {start} to {end}", args.limit if some else None)
     else:
         line = f"Searching {_route(args)} on {args.date}" + (f", back on {args.return_date}" if args.return_date else "")
     print(f"{line}…", file=sys.stderr)
@@ -92,21 +93,27 @@ def _days(*texts):
 
 def parse(argv):
     """The arguments of one command; a mistake, or --help, ends the process with its text."""
-    cli, commands = _parser()
-    if argv and argv[0] not in commands:
+    commands = _parser()
+    if argv[0] not in commands:
         close = difflib.get_close_matches(argv[0], commands, 1)
         print(f"flights: unknown command '{argv[0]}'." + (f" Did you mean {close[0]}?" if close else ""),
               "'flights --help' lists the commands", sep="\n", file=sys.stderr)
         sys.exit(2)
-    args, extra = cli.parse_known_args(argv)
-    command = commands[args.command]
+    command = commands[argv[0]]
+    # Intermixed, as Python 3.9 takes an END or a RETURN that comes after a flag for one too many
+    args, extra = command.parse_known_intermixed_args(argv[1:])
+    args.command = argv[0]
+    # First, or the flags that months had in search would be all it complains about
+    if args.command == "search" and months(args.date):
+        command.error(f"months go in dates: flights dates {args.origin} {args.destination} {args.date} --details 3")
     if extra and args.command != "test":
         command.error(f"unrecognized arguments: {' '.join(extra)}")
-    if args.command == "search":
-        if months(args.date) and args.return_date:
-            command.error("months take no RETURN: --stay sets the length of the trip")
-        if not months(args.date) and (args.stay or args.dates):
-            command.error("--stay and --dates go with months, for example: mar-apr --stay 14")
+    if args.command == "dates":
+        if months(args.start_date) and args.end_date:
+            command.error("months take no END: mar-apr goes from the first day of March to the last of April")
+        if not months(args.start_date) and not args.end_date:
+            command.error("START needs an END, unless it is months: mar, or mar-apr")
+        args.limit = max(args.limit, args.details or 0)
     return args
 
 
@@ -129,8 +136,7 @@ def months(text):
 
 
 def _parser():
-    cli = argparse.ArgumentParser(prog="flights", usage="flights COMMAND [ARGS]")
-    sub = cli.add_subparsers(prog="flights", dest="command", metavar="COMMAND", required=True)
+    sub = argparse.ArgumentParser().add_subparsers(prog="flights")
     # A date gone by would make an example that fails
     out, back, end = (str(date.today() + timedelta(days=n)) for n in (60, 74, 90))
 
@@ -143,31 +149,28 @@ def _parser():
         p.add_argument("origin", metavar="ORIGIN", help=code)
         p.add_argument("destination", metavar="DESTINATION", help="the same; 'flights airports' finds the codes")
 
-    def stay(p, when):
-        p.add_argument("--stay", type=_stay, metavar="DAYS", help=f"{when}round trips of DAYS, 14 or 14-21; without it, "
-                                                                  "one way")
-
     def limit(p, default, what):
         p.add_argument("--limit", type=int, default=default, metavar="N", help=what)
 
-    search = command("search", "Flights from every seller, on a date or on the cheapest dates of whole months.\n\n"
+    search = command("search", "Flights from airlines and agencies on a date you know; 'flights dates' finds the date.\n\n"
                      "Top picks are the cheapest flight and up to 2 that add something: a nonstop, a\n"
                      "single ticket, a bag or another airport. Other flights are the rest, by price.",
-                     f"LHR JFK {out} {back}", "LHR JFK mar-apr --stay 14-21 --dates 5")
+                     f"LHR JFK {out}", f"LHR JFK {out} {back}")
     route(search)
-    search.add_argument("date", metavar="DATE", help="YYYY-MM-DD, or months: mar, or mar-apr, each the next one to come")
-    search.add_argument("return_date", nargs="?", metavar="RETURN", help="YYYY-MM-DD, for a round trip; not with months")
+    search.add_argument("date", metavar="DATE", help="YYYY-MM-DD")
+    search.add_argument("return_date", nargs="?", metavar="RETURN", help="YYYY-MM-DD, for a round trip")
     limit(search, None, "also show the N cheapest of the other flights; with --json, the lines in others, 3 by default")
-    stay(search, "with months: ")
-    search.add_argument("--dates", type=_count, metavar="N", help="with months: how many of the cheapest dates to search, "
-                                                                  "3 by default")
-    dates = command("dates", "Lowest price per departure date in a range.", f"LHR JFK {out} {end}",
-                    f"LHR JFK {out} {end} --stay 14-21")
+    dates = command("dates", "The cheapest dates to fly, in whole months or a range; 'flights search' shows the flights of one.",
+                    "LHR JFK mar", "LHR JFK mar-apr --stay 14-21 --details 2", f"LHR JFK {out} {end}")
     route(dates)
-    dates.add_argument("start_date", metavar="START", help="first departure date, YYYY-MM-DD")
-    dates.add_argument("end_date", metavar="END", help="last departure date, YYYY-MM-DD; 93 dates at most")
-    stay(dates, "")
+    dates.add_argument("start_date", metavar="START", help="first departure date, YYYY-MM-DD, or months: mar, or mar-apr, "
+                                                           "each the next one to come")
+    dates.add_argument("end_date", nargs="?", metavar="END", help="last departure date, YYYY-MM-DD; not with months. 93 dates "
+                                                                  "at most")
+    dates.add_argument("--stay", type=_stay, metavar="DAYS", help="round trips of DAYS, 14 or 14-21; without it, one way")
     limit(dates, 10, "how many dates to show, 10 by default")
+    dates.add_argument("--details", type=_count, metavar="N", help="also show the flights of the N cheapest dates, 10 at most; "
+                                                                   "with --json, in each one's search")
     airports = command("airports", "Airports by code, city or name.", "london", "'new york'")
     airports.add_argument("query", metavar="QUERY", help="a code, a city or a name; quote it if it has spaces")
     meta = command("meta", "Development: the metasearch alone for one trip. It spends 1 search.", f"LHR JFK {out} {back}")
@@ -193,12 +196,12 @@ def _parser():
     # bin/flights sends these to bin/release.py: here they are only names to suggest
     for name in ("update", "rollback", "uninstall"):
         command(name, None)
-    return cli, sub.choices
+    return sub.choices
 
 
 def _count(text):
-    if not text.isdigit() or int(text) < 1:
-        raise argparse.ArgumentTypeError(f"'{text}' is not a number of dates: 1 or more")
+    if not text.isdigit() or not 1 <= int(text) <= 10:
+        raise argparse.ArgumentTypeError(f"'{text}' is not a number of dates from 1 to 10")
     return int(text)
 
 

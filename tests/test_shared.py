@@ -11,6 +11,8 @@ import unittest
 KEEP = "from letsfly import shared; shared.keep({idle}, {path!r}, 0.02, {lease})"
 DONE = ("import time; from letsfly import progress, shared; progress.ON = True; shared.enter({path!r}); progress.step('1 of 2'); "
         "start = time.monotonic(); progress.done(); print(time.monotonic() - start)")
+TURNS = ("import time; from letsfly import progress; progress.ON, progress.PATIENCE = True, 0; progress.step('1 of 2'); "
+         "time.sleep(0.7); progress.step('2 of 2'); time.sleep(0.2); progress.done(); time.sleep(0.3)")
 COMMAND = "import time; from letsfly import shared; shared.enter({path!r}); print('in', flush=True); time.sleep({for_s})"
 
 
@@ -20,9 +22,9 @@ class Shared(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.path = os.path.join(folder.name, "commands")
 
-    def run_code(self, code, **values):
+    def run_code(self, code, stderr=None, **values):
         process = subprocess.Popen([sys.executable, "-I", "-c", code.format(path=self.path, **values)],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True)
         self.addCleanup(lambda: (process.kill(), process.communicate()))
         return process
 
@@ -90,9 +92,7 @@ class Shared(unittest.TestCase):
 
     def done(self, answer):
         """Seconds a command takes to go on after it asks for its step to be erased, and what it said."""
-        process = subprocess.Popen([sys.executable, "-I", "-c", DONE.format(path=self.path)], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: (process.kill(), process.communicate()))
+        process = self.run_code(DONE, subprocess.PIPE)
         said = process.stderr.readline(), process.stderr.readline()
         if answer:
             process.stdin.write("\n")
@@ -101,8 +101,17 @@ class Shared(unittest.TestCase):
 
     def test_progress_waits_for_the_line_to_be_gone(self):
         seconds, said = self.done(answer=True)
-        self.assertEqual(said, ("STEP 1 of 2\n", "STEP \n"))
+        self.assertRegex("".join(said), r"^STEP . 1 of 2 · 0 s\nSTEP \n$")
         self.assertLess(seconds, 0.9)
+
+    def test_progress_turns_until_it_is_done(self):
+        process = self.run_code(TURNS, subprocess.PIPE)
+        _, said = process.communicate()
+        lines = said.splitlines()
+        self.assertGreater(len(set(lines)), 2)
+        self.assertEqual((lines[-1], lines.count("STEP ")), ("STEP ", 1))
+        # The seconds are the search's, whatever step it is on
+        self.assertEqual({line[7:] for line in lines if "2 of 2" in line}, {"2 of 2 · 1 s"})
 
     def test_progress_gives_up_on_a_terminal_that_does_not_answer(self):
         self.assertGreaterEqual(self.done(answer=False)[0], 1)

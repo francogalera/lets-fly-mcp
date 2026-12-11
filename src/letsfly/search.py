@@ -300,6 +300,7 @@ def dates(search, days, stays=(None,)):
     health = _Health(threading.Lock())
     pairs = [(day, stay) for stay in stays for day in days]
     what, outcomes = "dates" if len(stays) == 1 else "pages", []
+    progress.step(f"Google Flights: 0 of {len(pairs)} {what}")
     for outcome in POOL.map(lambda pair: _price_day(search, *pair, health), pairs):
         outcomes.append(outcome)
         progress.step(f"Google Flights: {len(outcomes)} of {len(pairs)} {what}")

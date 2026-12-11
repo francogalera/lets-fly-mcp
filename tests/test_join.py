@@ -263,8 +263,8 @@ class Joined(Base):
 
     def test_steps_of_a_search(self):
         self.serve(fake.Session(meta_one_way()))
-        self.assertEqual(self.steps(self.search), [f"{DAY}: asking Google Flights and every seller",
-                                                   f"{DAY}: waiting for the sellers"])
+        self.assertEqual(self.steps(self.search), [f"{DAY}: asking Google Flights, airlines and agencies",
+                                                   f"{DAY}: waiting for airlines and agencies"])
 
     def test_steps_of_a_search_do_not_say_that_google_answered_when_it_failed(self):
         def down(url):
@@ -281,14 +281,14 @@ class Joined(Base):
         self.sweep_by_trip({})
         self.serve(ByDay({}, graph={"cheapflights": []}))
         self.assertEqual(self.steps(tools.cheapest_dates, "AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7),
-                         ["Google Flights: 1 of 2 dates", "Google Flights: 2 of 2 dates",
-                          "Every seller: date 1 of 2", "Every seller: date 2 of 2"])
+                         ["Google Flights: 0 of 2 dates", "Google Flights: 1 of 2 dates", "Google Flights: 2 of 2 dates",
+                          "Airlines and agencies: date 1 of 2", "Airlines and agencies: date 2 of 2"])
 
     def test_steps_of_the_dates_with_several_stays_count_pages(self):
         self.sweep_by_trip({})
         steps = self.steps(tools.cheapest_dates, "AEP", "MDZ", "2027-03-01", "2027-03-01", trip_days=7, max_trip_days=8,
                            currency="ARS")
-        self.assertEqual(steps, ["Google Flights: 1 of 2 pages", "Google Flights: 2 of 2 pages"])
+        self.assertEqual(steps, [f"Google Flights: {n} of 2 pages" for n in (0, 1, 2)])
 
     def test_dates_sweep_every_stay_of_a_range(self):
         prices = {("2027-03-01", "2027-03-08"): 100, ("2027-03-01", "2027-03-09"): 95,

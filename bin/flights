@@ -214,16 +214,24 @@ open_shared() {
 # $1 and on: the command. Its stdin is fd 4, which never ends: inside, shared.py ends the command if docker exec dies.
 # The recorder writes there when it has erased the progress line
 exec_shared() {
-  local opts=()
-  [ ! -t 1 ] || opts=(-e "COLUMNS=$(tput cols 2>/dev/null || echo 120)")
-  case "$1" in search | dates) [ ! -t 2 ] || opts+=(-e FLIGHTS_PROGRESS=1) ;; esac
+  local opts=() size
+  if [ -t 1 ]; then
+    # Not tput: in the background it sees no terminal and says 80
+    size=$(stty size 2>/dev/null </dev/tty) || size="24 120"
+    opts=(-e "COLUMNS=${size#* }")
+    if [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then opts+=(-e FLIGHTS_STYLE=1); fi
+  fi
+  case "$1" in search | dates) ! redraws || opts+=(-e FLIGHTS_PROGRESS=1) ;; esac
   # An MCP client keeps the core's stderr in its log; a terminal would show a failed source as raw JSON
   exec docker exec -i ${opts[@]+"${opts[@]}"} "$SESSION-core" python -I -m letsfly "$@" <&4 \
     2> >(python3 -I "$HERE/src/letsfly/links.py" record "$LINKS" "$COMMAND-$$" "$ERRORS" >&4)
 }
 
+# Whether the terminal, if there is one, can draw a line over itself
+redraws() { [ -t 2 ] && [ "${TERM:-dumb}" != dumb ]; }
+
 # The progress line of a command that was cut
-erase() { [ ! -t 2 ] || printf '\r\033[K' >&2; }
+erase() { ! redraws || printf '\r\033[K' >&2; }
 
 run_shared() {
   local rc fifo

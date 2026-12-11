@@ -207,7 +207,7 @@ class ReleaseTest(unittest.TestCase):
     def try_out(self, commit, tree, **tags):
         self.version(commit, **tags)
         self.machine.tree = tree
-        self.release.update("/checkout", trial=True)
+        self.release.update("/checkout")
 
     def links(self):
         return tuple(os.readlink(os.path.join(self.root, n)) if os.path.islink(os.path.join(self.root, n)) else None
@@ -474,23 +474,18 @@ class ReleaseTest(unittest.TestCase):
                 self.release.warn_path()
             self.assertEqual(f"{folder} is not on PATH" in err.getvalue(), warns)
 
-    def test_update_and_install_warn_about_path_and_rollback_does_not(self):
-        warned = {}
-        for commit, argv in ((A, ["update"]), (B, ["install", "/checkout"]), (None, ["rollback"])):
+    def test_update_warns_about_path_and_rollback_does_not(self):
+        warned = []
+        for commit, argv in ((A, ["update"]), (B, ["update", "--from", "/checkout"]), (None, ["rollback"])):
             if commit:
                 self.version(commit)
             with mock.patch.object(sys, "argv", ["release.py", *argv]), \
                     mock.patch.dict(os.environ, {"PATH": "/usr/bin"}), \
                     contextlib.redirect_stderr(io.StringIO()) as err:
                 self.release.main()
-            warned[argv[0]] = "is not on PATH" in err.getvalue()
-        self.assertEqual(warned, {"update": True, "install": True, "rollback": False})
-
-    def test_an_install_counts_as_stable(self):
-        self.version(A)
-        self.release.update("/checkout")
-        self.update(B)
-        self.assertEqual(self.links(), ("releases/bbbbbbbbbbbb", "releases/aaaaaaaaaaaa"))
+            warned.append("is not on PATH" in err.getvalue())
+        self.assertEqual(warned, [True, True, False])
+        self.assertEqual(self.steps("build"), [("build", "releases/aaaaaaaaaaaa")])
 
     def installed(self):
         """Two versions, and what the searches left in both state folders."""

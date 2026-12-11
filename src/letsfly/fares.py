@@ -270,14 +270,14 @@ def flights(query, max_stops, cabin, live):
     alone. A Google error with no fare at all comes back in error, for the caller to raise."""
     legs = _trip(query) if live else None
     meta = LIVE.submit(_live, legs, query.adults, cabin, len(legs) == 2) if legs else None
-    progress.step(f"{query.dates[0]}: asking Google Flights" + " and every seller" * bool(meta))
+    progress.step(f"{query.dates[0]}: asking Google Flights" + ", airlines and agencies" * bool(meta))
     try:
         trips, lost, reference = search.flights(query)
         google_error = None
     except errors.FlightsError as e:  # the metasearch's fares may still answer
         trips, lost, reference, google_error = [], 0, None, e
     if meta:
-        progress.step(f"{query.dates[0]}: waiting for the sellers")
+        progress.step(f"{query.dates[0]}: waiting for airlines and agencies")
     result, cost, meta_error, pause = meta.result() if meta else (None, 0, None, None)
     asked, shared = search.split(trips, query.airlines)
     fares = list(_google(asked))
@@ -392,7 +392,7 @@ def _confirm(trip, sweep, stays, adults, max_stops):
             candidates.append(pair)
     lowest, cost = {}, 0
     for n, (day, back) in enumerate(candidates, 1):
-        progress.step(f"Every seller: date {n} of {len(candidates)}")
+        progress.step(f"Airlines and agencies: date {n} of {len(candidates)}")
         legs = [(origin, destination, day)] + ([(destination, origin, back)] if back else [])
         result, spent, error, pause = _live(legs, adults, "ECONOMY", bool(back))
         cost += spent
