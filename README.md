@@ -2,7 +2,7 @@
 
 An MCP server that lets your AI agent search flights, and a `flights` command that runs the same searches in your terminal. Fares and the cheapest dates in a range come from Google Flights, and a metasearch adds what each agency and airline charges for the same trip. Every result has a short link to its booking page. It works on Linux and macOS and runs inside Docker, reaching only the sites it reads. You need no API keys or accounts.
 
-![An MCP server for your agent in Claude Desktop, then flight search in the terminal](https://github.com/user-attachments/assets/19d72cf7-3349-45ba-b9f8-ff53cff19ce3)
+![An MCP server for your agent in Claude Desktop, then flight search in the terminal](https://github.com/user-attachments/assets/f850a392-1d32-45c0-abf5-f04e94fed046)
 
 ## Setup
 
@@ -96,7 +96,7 @@ Every PR runs `flights test` on GitHub Actions, and main only takes changes from
 
 ### Releases
 
-Every release is built for amd64 and arm64, and is published only after `flights test` and `flights selftest --no-filters` pass on both, with the digests of the images that passed. To publish one: `gh workflow run release.yml -f version=vX.Y.Z`. The filter checks test Google, not the image, so run them on your machine with `flights selftest` or `flights audit filters`.
+Every release is built for amd64 and arm64, and is published only after `flights test` and `flights selftest --no-filters` pass on both, with the digests of the images that passed. The filter checks test Google, not the image, so run them on your machine with `flights selftest` or `flights audit filters`.
 
 ## Credits
 
