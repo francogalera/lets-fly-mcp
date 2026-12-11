@@ -40,7 +40,7 @@ Add `--json` to any search to get what the agent gets. In scripts, the exit code
 ## Tools
 
 - `search_flights`: flights on a date, a round trip or a multi-city trip, from Google Flights and the metasearch in one list. Each itinerary shows once, at its lowest fare. The reply picks up to 3 options in full, with where to buy each, bags and fees, layovers and separate tickets: the cheapest, then each that adds a nonstop, a single ticket, a bag or another airport, with its other times at the same fare. The other itineraries come one line each, with the lowest fare per airline and stops. An airline to avoid, arrival hours, the longest trip or layover and a single ticket filter before the options are picked.
-- `cheapest_dates`: the lowest fare for each departure date in a range of up to 93 days, with live fares from every seller on the 5 most promising dates.
+- `cheapest_dates`: the lowest fare for each departure date in a range of up to 93 days, with live fares from airlines and agencies on the 5 most promising dates.
 - `find_airports`: airports by code, city (Spanish names too) or name; a city code lists all its airports.
 
 The metasearch prices in USD, from one airport or city to another. Outside that, or when it does not answer, results come from Google Flights alone and say so.

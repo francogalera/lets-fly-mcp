@@ -14,7 +14,7 @@ MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 
 GROUPS = (
     ("commands", (
-        ("search ORIGIN DESTINATION DATE [RETURN]", "flights on a date, or a round trip, from every seller"),
+        ("search ORIGIN DESTINATION DATE [RETURN]", "flights from airlines and agencies, one way or round trip"),
         ("dates ORIGIN DESTINATION MONTHS [--stay DAYS]", "the cheapest dates of whole months (mar, mar-apr); --details 2 adds the flights of 2"),
         ("dates ORIGIN DESTINATION START END [--stay DAYS]", "the same from one day to another"),
         ("airports QUERY", "airports by code, city or name"),
@@ -152,7 +152,7 @@ def _parser():
     def limit(p, default, what):
         p.add_argument("--limit", type=int, default=default, metavar="N", help=what)
 
-    search = command("search", "The flights of a date you know, from every seller; 'flights dates' finds the date.\n\n"
+    search = command("search", "Flights from airlines and agencies on a date you know; 'flights dates' finds the date.\n\n"
                      "Top picks are the cheapest flight and up to 2 that add something: a nonstop, a\n"
                      "single ticket, a bag or another airport. Other flights are the rest, by price.",
                      f"LHR JFK {out}", f"LHR JFK {out} {back}")

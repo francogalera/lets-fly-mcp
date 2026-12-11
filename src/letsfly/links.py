@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -255,6 +256,9 @@ if __name__ == "__main__":
     if command == "record":  # record ROOT NAME [DIAGNOSTICS], from the core's stderr, UTF-8 whatever the host's locale
         for stream in (sys.stdin, sys.stderr):
             stream.reconfigure(encoding="utf-8", errors="surrogateescape")
+        if args[2:]:
+            # A terminal's: bash has it ignore Ctrl-C, and a step drawn after bin/flights erased the line would stay
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
         record(sys.stdin, session_file(*args[:2]), sys.stderr, os.path.join(args[0], INDEX), (args[2:] or [None])[0],
                sys.stdout)
     elif command == "serve":  # serve ROOT

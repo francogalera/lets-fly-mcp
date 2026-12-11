@@ -5,6 +5,7 @@ import fcntl
 import http.client
 import io
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -116,6 +117,22 @@ class Record(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             links.record(io.StringIO("STEP 1 of 2\n"), os.path.join(root, "x.tsv"), terminal)
         self.assertEqual(terminal.getvalue(), "STEP 1 of 2\n")
+
+    def test_progress_ends_at_ctrl_c_with_its_command_and_the_mcp_keeps_its_recorder(self):
+        for more, ends in ((["errors.log"], -signal.SIGINT), ([], 0)):
+            with self.subTest(ends=ends), tempfile.TemporaryDirectory() as root:
+                # bash leaves SIGINT ignored in what it runs in the background
+                recorder = subprocess.Popen([sys.executable, "-I", links.__file__, "record", root, "x", *more],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
+                self.addCleanup(lambda process=recorder: (process.kill(), process.communicate()))
+                recorder.stdin.write("started\n")
+                recorder.stdin.flush()
+                self.assertEqual(recorder.stderr.readline(), "started\n")
+                recorder.send_signal(signal.SIGINT)
+                if not ends:
+                    recorder.communicate()
+                self.assertEqual(recorder.wait(5), ends)
 
     def test_a_session_without_links_leaves_no_file(self):
         with tempfile.TemporaryDirectory() as root:

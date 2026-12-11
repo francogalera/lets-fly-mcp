@@ -1,10 +1,17 @@
 """The flights terminal: the same searches as the MCP, as text or JSON."""
 import json
+import os
 import re
+import shutil
 import sys
 from datetime import date, datetime, timedelta
 
 from letsfly import audit, cli, errors, models, progress, shared, tools
+
+# bin/flights passes both, since the core sees no terminal: whether it is one for bold and grey, and its columns, 0 for none
+STYLED = os.environ.get("FLIGHTS_STYLE") == "1"
+WIDTH = shutil.get_terminal_size((0, 0)).columns
+PLAIN, BOLD, GREY = "", "\033[1m", "\033[2m"
 
 
 def main():
@@ -103,10 +110,9 @@ def _text(command, out, args, show=0, more="--limit 5"):
     if command == "dates" and not out["dates"]:
         # Its note tells the agent which tool to try next, which a terminal user has no use for
         return ["No fares found for these dates", *_unchecked(out)]
-    lines = list(_flights(out, show, more) if command in ("search", "meta") else TEXT[command](out))
-    if command in ("search", "meta"):
-        lines.append(f"{out['count']} option{'s' * (out['count'] != 1)} · {out['currency']} for 1 adult")
-    elif command == "dates" and out["dates"]:
+    text = {"dates": _dates, "airports": _airports}.get(command)
+    lines = list(text(out) if text else _flights(out, show, more))
+    if command == "dates":
         lines.append(f"{out['count']} date{'s' * (out['count'] != 1)} · {out['currency']} for 1 adult")
     lines += _notes(out)
     if "budget" in out:
@@ -143,8 +149,8 @@ def _notes(out):
         yield out["note"]
     # A note says why some sellers are missing, unless it is known when they are back
     if out.get("sellers") == "some" and (out.get("all_sellers_in") or not out.get("note")):
-        back = f": every seller is back in {out['all_sellers_in']} s" if out.get("all_sellers_in") else ""
-        yield f"Some sellers only{back}"
+        again = f" Search again in {out['all_sellers_in']} s to see them all." if out.get("all_sellers_in") else ""
+        yield f"Some prices are missing.{again}"
 
 
 WORDS = {"find_airports": "'flights airports'", "search_flights": "'flights search'", "cheapest_dates": "'flights dates'",
@@ -155,98 +161,143 @@ BAGS = {0: "no", 1: "yes", None: "not reported"}
 
 
 def _flights(out, show, more):
-    """Each option as a numbered block whose legs, and those of its other times, line up in columns; then the show
-    cheapest of the other itineraries the same way, each group under a title, and one line about the rest, which more
-    shows."""
-    blocks, others = _blocks(out, show), out.get("others_total", 0)
-    widths = _widths([line for _, items in blocks for line in items if isinstance(line, list)])
-    if others:
-        yield "Top pick" + "s" * (out["count"] > 1)
-    for n, (row, items) in enumerate(blocks, 1):
-        if n == out["count"] + 1:
-            yield "Other flights"
-        # meta's rows are not picks, and an outbound's price is not the trip's
-        cheapest = n == 1 and "others_total" in out and out["count"] + others > 1 and not row.get("price_estimated")
-        yield f"{n}  " + "  ·  ".join(_heading(row, out["currency"], cheapest))
-        yield from (f"   {_pad(line, widths) if isinstance(line, list) else line}" for line in items)
+    """The options under a title with their dates, a block each; the show cheapest of the other itineraries, two lines
+    each; and how many are left, which more shows."""
+    count, currency, total = out["count"], out["currency"], out.get("others_total", 0)
+    others = [row for row in out.get("others", [])[:show] if isinstance(row, dict)]
+    if out["flights"]:
+        when = ", ".join(f"{label.lower()} {_day(leg['depart'][:10])}" for label, leg in _directions(out["flights"][0]))
+        # meta's rows are not picks
+        picks = [("Top pick" + "s" * (count > 1), BOLD), (f"  {when}", GREY)] if "others_total" in out else [(when, BOLD)]
+        yield from _line(*picks)
+    for n, row in enumerate(out["flights"], 1):
+        # An outbound's price is not the trip's
+        cheapest = n == 1 and "others_total" in out and count + total > 1 and not row.get("price_estimated")
+        yield from _option(n, row, currency, cheapest)
         yield ""
-    rest = others - (len(blocks) - out["count"])
-    if rest > 0:
-        left = f"{rest} other flight{'s' * (rest > 1)}"
-        cheapest = out["others"][0].get("price") if not show and out.get("others") else None
-        if show:
-            yield f"{left}: a higher --limit shows them"
-        else:
-            price = f" from {out['currency']} {cheapest:.0f}" if cheapest is not None else ""
-            yield f"{left}{price}: {more} shows {'them' if rest > 1 else 'it'}"
+    if others:
+        yield from _line(("Other flights", BOLD))
+        for n, row in enumerate(others, count + 1):
+            yield from _other(n, row, currency)
+        yield ""
+    adults, left = f"{currency} for 1 adult", total - len(others)
+    if left <= 0:
+        yield from _line((adults, GREY))
+        return
+    cheapest = out["others"][0].get("price") if not show and out.get("others") else None
+    price = f" from {currency} {cheapest:.0f}" if cheapest is not None else ""
+    how = "a higher --limit shows them" if show else f"{more} shows {'them' if left > 1 else 'it'}"
+    yield from _line((f"{left} other flight{'s' * (left > 1)}{price}: {how}", GREY), (f"  ·  {adults}", GREY))
 
 
-def _blocks(out, show):
-    rows = out["flights"] + [row for row in out.get("others", [])[:show] if isinstance(row, dict)]
-    return [(row, _items(row)) for row in rows]
-
-
-def _items(row):
-    """An option's lines below its heading: a leg is a list of columns ending in its link, the rest plain text. Another
-    time shows only the directions it does not share with the option."""
-    items = [_leg(label, leg) + [""] for label, leg in _directions(row)]
-    if row.get("link"):
-        items.append(row["link"])
-    times = row.get("times", [])
-    if times:
-        items.append("also at this fare:")
-    for time in times:
-        if isinstance(time, str):
-            items.append(time)
-            continue
-        legs = [(label, leg) for (label, leg), (_, mine) in zip(_directions(time), _directions(row))
-                if (leg["flights"], leg["depart"]) != (mine["flights"], mine["depart"])] or _directions(time)
-        items += [_leg(label, leg) + [time.get("link", "") if leg is legs[-1][1] else ""] for label, leg in legs]
-    if row.get("times_total", 0) > len(times):
-        items.append(f"and {row['times_total'] - len(times)} more times at this fare")
-    return items
-
-
-def _heading(row, currency, cheapest=False):
-    """An option's first line; next to its price, why it is a pick."""
-    price = f"{currency} {row['price']:.0f}" if row["price"] is not None else "price unknown"
-    if cheapest and row["price"] is not None:
-        price += " (cheapest)"
-    elif row.get("adds"):
-        price += f" (adds {', '.join(name.replace('carry_on', 'carry-on').replace('_', ' ') for name in row['adds'])})"
-    if row.get("seller"):
-        seller = f"{row['seller']} ({row['site']})" if row.get("site") else row["seller"]
-    else:
-        seller = GOOGLE
+def _option(n, row, currency, cheapest):
+    """A pick, or a row of meta: its price and bags, a line per direction, where to buy it and its other times."""
     bags = row["bags"]
     if bags["carry_on"] is None and bags["checked"] is None:
         held = "bags not reported"
     else:
         held = f"carry-on {BAGS.get(bags['carry_on'], bags['carry_on'])}, checked {BAGS.get(bags['checked'], bags['checked'])}"
+    yield from _line(*_heading(n, row, currency, cheapest), (f"  ·  {held}", GREY))
+    legs = _directions(row)
+    wide = max(len(_clock(leg)) for _, leg in legs)
+    for label, leg in legs:
+        yield from _line((f"   {label:4}  {_clock(leg):{wide}}  {_hours(leg)}  {_stops(leg)}", PLAIN), (f"  {leg['flights']}", GREY))
+    link = [(f"   {row['link']}", PLAIN)] if row.get("link") else []
+    yield from _line(*link, (f"{'  ' if link else '   '}{_seller(row, GOOGLE)}", GREY))
+    also = _also(row)
+    if also:
+        yield from _line((f"   {also}", GREY))
+
+
+def _other(n, row, currency):
+    """Another itinerary in two lines, in a terminal wide enough: its price and where to buy it, and its directions."""
+    link = [(f"  {row['link']}", PLAIN)] if row.get("link") else []
+    yield from _line(*_heading(n, row, currency), *link, (f"  {_seller(row, 'Google Flights')}", GREY))
+    yield from _line(*((f"   {_clock(leg)}  {_hours(leg)}  {_waits(leg)}", PLAIN) for _, leg in _directions(row)))
+
+
+def _heading(n, row, currency, cheapest=False):
+    """What an itinerary costs and why it is a pick, its airlines and what to know before buying it."""
+    price = f"{currency} {row['price']:.0f}" if row["price"] is not None else "price unknown"
+    why = ""
+    if cheapest and row["price"] is not None:
+        why = " (cheapest)"
+    elif row.get("adds"):
+        why = f" (adds {', '.join(name.replace('carry_on', 'carry-on').replace('_', ' ') for name in row['adds'])})"
     notes = ["separate tickets"] * bool(row.get("self_transfer")) + ["outbound price only"] * bool(
         row.get("price_estimated")) + ["price maybe another seller's"] * bool(row.get("price_other_seller"))
-    return [f"{price}  {row['airlines']}", seller, held, *notes]
+    return [(f"{n}  ", PLAIN), (price, BOLD), (f"{why}  {row['airlines']}", PLAIN), *((f"  {note}", BOLD) for note in notes)]
+
+
+def _seller(row, google):
+    if not row.get("seller"):
+        return google
+    return f"{row['seller']} ({row['site']})" if row.get("site") else row["seller"]
+
+
+def _also(row):
+    """An option's other times at its fare: when each leaves, in the directions where the option leaves at another hour."""
+    said = {}
+    for time in row.get("times", []):
+        new = {label.lower(): leg["depart"][11:] for (label, leg), (_, mine) in zip(_directions(time), _directions(row))
+               if leg["depart"] != mine["depart"]}
+        if len(new) > 1:
+            said.setdefault("", []).append(" with ".join(f"{hour} {way}" for way, hour in new.items()))
+        for way, hour in new.items() if len(new) == 1 else ():
+            said.setdefault(f"{way} at ", []).append(hour)
+    if not said:
+        return ""
+    more = row.get("times_total", 0) - len(row["times"])
+    # Two of the same hour differ in their connection
+    return "also " + ", ".join(way + ", ".join(dict.fromkeys(hours)) for way, hours in said.items()) + (
+        f" and {more} more" * (more > 0)) + ", same fare"
 
 
 def _directions(row):
     legs = [row["out"]] + ([row["back"]] if row.get("back") else []) + row.get("more", [])
-    return [(("Out ", "Back")[i] if i < 2 else f"Leg {i + 1}", leg) for i, leg in enumerate(legs)]
+    return [(("Out", "Back")[i] if i < 2 else f"Leg {i + 1}", leg) for i, leg in enumerate(legs)]
 
 
-def _leg(label, leg):
-    """One direction as its columns: label, day, times and ends, duration, stops, flights."""
+def _clock(leg):
+    """When and where a direction leaves and arrives."""
     depart, arrive = (datetime.strptime(leg[end], "%Y-%m-%d %H:%M") for end in ("depart", "arrive"))
-    stops = leg["route"].split("-")
-    later = (arrive.date() - depart.date()).days
+    ends, later = leg["route"].split("-"), (arrive.date() - depart.date()).days
+    return f"{depart:%H:%M} {ends[0]} → {arrive:%H:%M} {ends[-1]}" + (f" {later:+d}" if later else "")
+
+
+def _hours(leg):
     # hours comes rounded to a tenth, so the minutes here can be up to 3 off
-    minutes = round(leg["hours"] * 60)
-    where = [f"{stop} {x['minutes'] // 60}h{x['minutes'] % 60:02d}" + " overnight" * bool(x.get("overnight"))
+    return _span(round(leg["hours"] * 60))
+
+
+def _span(minutes):
+    return f"{minutes // 60}h{minutes % 60:02d}"
+
+
+def _stops(leg):
+    where = [f"{stop} {_span(x['minutes'])}" + " overnight" * bool(x.get("overnight"))
              + " airport change" * bool(x.get("change_of_airport"))
-             for stop, x in zip(stops[1:-1], leg["layovers"])]
-    return [label, _day(leg["depart"][:10]),
-            f"{depart:%H:%M} {stops[0]} → {arrive:%H:%M} {stops[-1]}" + (f" {later:+d}" if later else ""),
-            f"{minutes // 60}h{minutes % 60:02d}",
-            (f"{len(where)} stop{'s' * (len(where) > 1)}: " + ", ".join(where)) if where else "nonstop", leg["flights"]]
+             for stop, x in zip(leg["route"].split("-")[1:-1], leg["layovers"])]
+    return f"{len(where)} stop{'s' * (len(where) > 1)}: {', '.join(where)}" if where else "nonstop"
+
+
+def _waits(leg):
+    """How many stops, and how long in all."""
+    stops = leg["layovers"]
+    return f"{len(stops)} stop{'s' * (len(stops) > 1)} {_span(sum(x['minutes'] for x in stops))}" if stops else "nonstop"
+
+
+def _line(*parts):
+    """The (text, style) parts of a line, on as many lines as the terminal's width asks for: it only breaks between two, so
+    a link stays whole."""
+    lines, used = [""], 0
+    for text, style in parts:
+        if WIDTH and used and used + len(text) > WIDTH:
+            lines.append("")
+            text, used = f"   {text.lstrip(' ·')}", 0
+        used += len(text)
+        lines[-1] += f"{style}{text}\033[0m" if STYLED and style else text
+    return lines
 
 
 def _day(text):
@@ -255,18 +306,10 @@ def _day(text):
     return f"{DAYS[day.weekday()]} {day.day:02d} {cli.MONTHS[day.month - 1]}"
 
 
-def _widths(lines):
-    return [max(map(len, column)) for column in zip(*lines)] if lines else []
-
-
-def _pad(line, widths):
-    return "  ".join([c.ljust(w) for c, w in zip(line[:-1], widths)] + line[-1:]).rstrip()
-
-
-def _columns(lines, widths=None):
-    """Each line's columns padded to widths, by default the widest of all lines; the last one left as is."""
-    widths = widths or _widths(lines)
-    return iter("  ".join([c.ljust(w) for c, w in zip(line[:-1], widths)] + line[-1:]) for line in lines)
+def _columns(lines):
+    """Each line's columns padded to the widest of all lines; the last one left as is."""
+    widths = [max(map(len, column)) for column in zip(*lines)]
+    return ("  ".join([c.ljust(w) for c, w in zip(line[:-1], widths)] + line[-1:]) for line in lines)
 
 
 def _dates(out):
@@ -275,8 +318,7 @@ def _dates(out):
     for n, row in enumerate(out["dates"], 1):
         when = _day(row["date"]) + (f" → {_day(row['return'])}" if row.get("return") else "")
         if row.get("seller"):
-            last = f"{row['seller']} ({row['site']})" if row.get("site") else row["seller"]
-            last += f"  {row['link']}" if row.get("link") else ""
+            last = _seller(row, "") + (f"  {row['link']}" if row.get("link") else "")
         elif row.get("same_price_stays"):
             last = f"same price at {', '.join(map(str, row['same_price_stays']))} days"
         else:
@@ -304,8 +346,6 @@ def _airports(out):
     for a in out["airports"]:
         yield f"{a['code']}  {a['name']}"
 
-
-TEXT = {"search": _flights, "dates": _dates, "airports": _airports, "meta": _flights}
 
 if __name__ == "__main__":
     sys.exit(main())
