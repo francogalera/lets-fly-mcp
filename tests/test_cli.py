@@ -54,8 +54,8 @@ class Cli(unittest.TestCase):
                     self.assertTrue(out.startswith(f"usage: flights {name}"), out)
 
     def test_help_of_the_searches_describes_every_argument_with_an_example(self):
-        arguments = {"search": ("ORIGIN", "DESTINATION", "DATE", "RETURN", "--limit", "--stay", "--dates", "--json"),
-                     "dates": ("ORIGIN", "DESTINATION", "START", "END", "--stay", "--limit", "--json"),
+        arguments = {"search": ("ORIGIN", "DESTINATION", "DATE", "RETURN", "--limit", "--json"),
+                     "dates": ("ORIGIN", "DESTINATION", "START", "END", "--stay", "--limit", "--details", "--json"),
                      "airports": ("QUERY", "--json")}
         for name, named in arguments.items():
             text = ask(name, "--help")[1]
@@ -64,8 +64,10 @@ class Cli(unittest.TestCase):
                     # Described on its own line, or on the next one when the name is long
                     self.assertRegex(text, rf"\n  {argument}(?: [A-Z]+)?(?:  +|\n {{10,}})\w")
             self.assertIn(f"examples:\n  flights {name} ", text)
-        for name in ("search", "dates"):
-            self.assertIn("YYYY-MM-DD", ask(name, "--help")[1])
+        for name, other in (("search", "dates"), ("dates", "search")):
+            text = ask(name, "--help")[1]
+            self.assertIn("YYYY-MM-DD", text)
+            self.assertIn(f"'flights {other}'", text.split("\n\n")[1])
 
     def test_help_examples_are_commands_that_run(self):
         for name in ("search", "dates", "airports"):
@@ -87,7 +89,9 @@ class Cli(unittest.TestCase):
                                                      "'flights --help' lists the commands\n"))
 
     def test_help_is_not_needed_by_a_command_that_can_run(self):
-        for argv in (["search", "EZE", "MAD", "2027-03-01"], ["search", "EZE", "MAD", "mar", "--stay", "14"],
+        for argv in (["search", "EZE", "MAD", "2027-03-01"], ["dates", "EZE", "MAD", "mar", "--stay", "14"],
+                     ["dates", "EZE", "MAD", "2027-03-01", "--stay", "14", "2027-03-31", "--details", "2"],
+                     ["search", "EZE", "MAD", "2027-03-01", "--limit", "5", "2027-03-15"],
                      ["search", "XXQ", "MAD", "03/01/2027"], ["mcp"], ["images"], ["audit", "filters"],
                      ["test", "-k", "test_help"], ["selftest", "--no-filters"]):
             with self.subTest(argv):
@@ -95,14 +99,24 @@ class Cli(unittest.TestCase):
 
     def test_help_for_a_mistyped_argument_comes_before_docker(self):
         for argv, says in ((["search", "EZE", "MAD"], "required: DATE"),
-                           (["search", "EZE", "MAD", "mar", "--stay", "abc"], "'abc' is not a stay"),
-                           (["search", "EZE", "MAD", "mar", "2027-03-09"], "months take no RETURN"),
-                           (["search", "EZE", "MAD", "2027-03-01", "--dates", "2"], "go with months"),
+                           (["dates", "EZE", "MAD", "mar", "--stay", "abc"], "'abc' is not a stay"),
+                           (["dates", "EZE", "MAD", "mar", "--details", "0"], "'0' is not a number of dates"),
+                           (["dates", "EZE", "MAD", "mar", "--details", "11"], "'11' is not a number of dates from 1 to 10"),
+                           (["dates", "EZE", "MAD", "mar", "2027-03-09"], "months take no END"),
+                           (["dates", "EZE", "MAD", "2027-03-01"], "START needs an END"),
+                           (["search", "EZE", "MAD", "2027-03-01", "--stay", "14"], "unrecognized arguments: --stay"),
                            (["images", "now"], "unrecognized arguments: now")):
             with self.subTest(argv):
                 code, out, err = ask(*argv)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn(says, err)
+
+    def test_months_go_in_dates_and_search_says_so(self):
+        for flags in ([], ["--stay", "14", "--dates", "2"], ["2027-04-01"], ["--json"]):
+            with self.subTest(flags):
+                code, out, err = ask("search", "EZE", "mad", "Mar-apr", *flags)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("error: months go in dates: flights dates EZE mad Mar-apr --details 3\n", err)
 
     def test_first_line_names_the_search_in_a_terminal_and_nowhere_else(self):
         for argv, line in (("search EZE mad 2027-03-01", "Searching EZE → MAD on 2027-03-01…"),
@@ -116,9 +130,11 @@ class Cli(unittest.TestCase):
 
     def test_first_line_of_a_range_says_how_many_dates_it_is_after_and_the_stay(self):
         for argv, line in (
-                ("search EZE MAD mar", "in Mar for the 3 cheapest dates to fly EZE → MAD one way"),
-                ("search EZE MAD mar-apr --stay 14 --dates 1",
+                ("dates EZE MAD mar", "in Mar for the 10 cheapest dates to fly EZE → MAD one way"),
+                ("dates EZE MAD mar-apr --stay 14 --limit 1",
                  "from Mar to Apr for the cheapest date to fly EZE → MAD and stay 14 days"),
+                ("dates EZE MAD mar --limit 2 --details 4", "in Mar for the 4 cheapest dates to fly EZE → MAD one way"),
+                ("dates EZE MAD mar --details 2 --limit 5", "in Mar for the 5 cheapest dates to fly EZE → MAD one way"),
                 ("dates EZE MAD 2027-03-01 2027-03-31",
                  "from 01 Mar to 31 Mar for the 10 cheapest dates to fly EZE → MAD one way"),
                 ("dates EZE MAD 2027-03-01 2027-03-31 --stay 14-21 --limit 5",

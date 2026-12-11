@@ -23,8 +23,8 @@ Ask a new agent session for flights in plain words: the `flights` MCP searches t
 Or search from any terminal:
 
     flights search ORIGIN DESTINATION DATE [RETURN]               flights on a date, or a round trip
-    flights search ORIGIN DESTINATION MONTHS [--stay DAYS]        every date of the whole months (mar, mar-apr); --stay 14 or 14-21 for round trips
-    flights dates ORIGIN DESTINATION START END [--stay DAYS]      lowest price per departure date; --stay 14 or 14-21 for round trips
+    flights dates ORIGIN DESTINATION MONTHS [--stay DAYS]         the cheapest dates of whole months (mar, mar-apr); --stay 14 or 14-21 for round trips
+    flights dates ORIGIN DESTINATION START END [--stay DAYS]      the same from one day to another
     flights airports QUERY                                        airports by code, city or name
     flights stop                                                  stop the container the searches share (see Security)
     flights update                                                install the latest release (see Setup)
@@ -33,9 +33,9 @@ Or search from any terminal:
     flights --version                                             the version installed
     flights --help                                                every command; flights help COMMAND for one
 
-To find the cheapest time to travel, give months instead of a date: `flights search LHR JFK mar-apr --stay 14-21` checks every day from March 1 to April 30 for trips of 14 to 21 days and shows you the flights on the 3 cheapest dates. Add `--dates 5` to see 5 dates, use `--stay 14` for exactly 14 days, or leave out `--stay` for one-way flights. You always get the next months to come: a month that has passed means next year's, and the current month starts today.
+To find the cheapest time to travel, give `flights dates` the months you can travel: `flights dates LHR JFK mar-apr --stay 14-21` checks every day from March 1 to April 30 for trips of 14 to 21 days and lists the 10 cheapest dates. Add `--details 2` to see the flights on the 2 cheapest, use `--stay 14` for exactly 14 days, or leave out `--stay` for one-way flights. You always get the next months to come: a month that has passed means next year's, and the current month starts today.
 
-Each search command takes `--json`, which prints what the agent gets. In a script, a search exits with 0 when it got an answer, even if the answer is that there are no flights, with 1 when a source failed, and with 2 when the request has to change. Errors go to stderr, or inside the reply with `--json`.
+Add `--json` to any search to get what the agent gets. In scripts, the exit code is 0 for an answer, even if there are no flights, 1 if a source failed, and 2 if the request needs fixing. Errors go to stderr; with `--json`, a failed search puts its error in the JSON instead.
 
 ## Tools
 

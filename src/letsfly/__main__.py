@@ -27,12 +27,12 @@ def _run(command, args, as_json):
         # One more row than shown gives the price the line about the rest quotes
         show = args["limit"] or 0
         args["limit"] = 3 if as_json and args["limit"] is None else max(show, 1)
-    if command == "search":
-        months, stay, count = _months(args["date"]), args.pop("stay"), args.pop("dates")
-        if months:
-            return _by_months(args, months, stay or (None, None), count or 3, as_json, show)
     if command == "dates":
         args["trip_days"], args["max_trip_days"] = args.pop("stay") or (None, None)
+        args["start_date"], args["end_date"] = _months(args["start_date"]) or (args["start_date"], args["end_date"])
+        details = args.pop("details")
+        if details:
+            return _detailed(args, details, as_json)
     out = {"search": tools.search_flights, "dates": tools.cheapest_dates, "airports": tools.find_airports,
            "meta": tools.meta_flights}[command](**args)
     progress.done()
@@ -43,38 +43,36 @@ def _run(command, args, as_json):
     return errors.exit_code(out)
 
 
-def _by_months(args, months, stay, count, as_json, show):
-    """The sweep of the months, then a search of each of its count cheapest dates, one after another."""
-    origin, destination = args["origin"], args["destination"]
-    sweep = tools.cheapest_dates(origin, destination, *months, trip_days=stay[0], max_trip_days=stay[1], limit=count)
-    rows = sweep.get("dates", [])
-    replies = [tools.search_flights(origin, destination, row["date"], row.get("return"), limit=args["limit"])
-               for row in rows]
+def _detailed(args, count, as_json):
+    """The sweep, then a search of each of its count cheapest dates, one after another."""
+    route = args["origin"], args["destination"]
+    sweep = tools.cheapest_dates(**args)
+    dates = sweep.get("dates", [])
+    rows = dates[:count]
+    replies = [tools.search_flights(*route, row["date"], row.get("return"), limit=3 if as_json else 1) for row in rows]
     progress.done()
     codes = [errors.exit_code(reply) for reply in replies]
     # One date that answered is an answer, as a search is with one source down
     code = errors.exit_code(sweep) or (codes[0] if codes and all(codes) else 0)
     if as_json:
-        print(json.dumps({"dates": sweep, "searches": replies}, ensure_ascii=False, indent=1))
+        if rows:
+            sweep = sweep | {"dates": [row | {"search": reply} for row, reply in zip(rows, replies)] + dates[count:]}
+        print(json.dumps(sweep, ensure_ascii=False, indent=1))
         return code
-    if not rows:
-        _show("dates", sweep, args, show)
-        return code
-    widths = _widths([line for reply in replies if "flights" in reply for _, items in _blocks(reply, show)
-                      for line in items if isinstance(line, list)])
-    lines = []
+    _show("dates", sweep, args)
     for row, reply, failed in zip(rows, replies, codes):
-        when = _day(row["date"]) + (f" → {_day(row['return'])}" if row.get("return") else "")
+        days = [row[end] for end in ("date", "return") if end in row]
+        when = " → ".join(map(_day, days))
         if failed:
             _complain(reply["error"], f"{when}: ")
+        elif "error" in reply:
+            print("", f"{when}: {_text('search', reply, args)[0]}", sep="\n")
         else:
-            lines += [when, "", *_text("search", reply, args, widths, show), ""]
-    if lines:
-        print("\n".join(lines + list(_notes(sweep))).rstrip())
+            print("", *_text("search", reply, args, more=f"flights search {' '.join([*route, *days])} --limit 5"), sep="\n")
     return code
 
 
-def _show(command, out, args, show):
+def _show(command, out, args, show=0):
     if errors.exit_code(out):
         _complain(out["error"])
     else:
@@ -96,7 +94,7 @@ def _words(text):
     return re.sub(r"\w+", lambda word: WORDS.get(word[0], word[0]), " ".join(text.split()))
 
 
-def _text(command, out, args, widths=None, show=0):
+def _text(command, out, args, show=0, more="--limit 5"):
     """The lines a reply prints: one line when it found nothing, else its rows and footer."""
     if "error" in out:
         return [". ".join(filter(None, map(_words, (out["error"]["message"], out["error"].get("hint", "")))))]
@@ -105,7 +103,7 @@ def _text(command, out, args, widths=None, show=0):
     if command == "dates" and not out["dates"]:
         # Its note tells the agent which tool to try next, which a terminal user has no use for
         return ["No fares found for these dates", *_unchecked(out)]
-    lines = list(_flights(out, widths, show) if command in ("search", "meta") else TEXT[command](out))
+    lines = list(_flights(out, show, more) if command in ("search", "meta") else TEXT[command](out))
     if command in ("search", "meta"):
         lines.append(f"{out['count']} option{'s' * (out['count'] != 1)} · {out['currency']} for 1 adult")
     elif command == "dates" and out["dates"]:
@@ -156,11 +154,12 @@ GOOGLE = "Google Flights (the link lists where to buy)"
 BAGS = {0: "no", 1: "yes", None: "not reported"}
 
 
-def _flights(out, widths=None, show=0):
+def _flights(out, show, more):
     """Each option as a numbered block whose legs, and those of its other times, line up in columns; then the show
-    cheapest of the other itineraries the same way, each group under a title, and one line about the rest."""
+    cheapest of the other itineraries the same way, each group under a title, and one line about the rest, which more
+    shows."""
     blocks, others = _blocks(out, show), out.get("others_total", 0)
-    widths = widths or _widths([line for _, items in blocks for line in items if isinstance(line, list)])
+    widths = _widths([line for _, items in blocks for line in items if isinstance(line, list)])
     if others:
         yield "Top pick" + "s" * (out["count"] > 1)
     for n, (row, items) in enumerate(blocks, 1):
@@ -173,13 +172,13 @@ def _flights(out, widths=None, show=0):
         yield ""
     rest = others - (len(blocks) - out["count"])
     if rest > 0:
-        more = f"{rest} other flight{'s' * (rest > 1)}"
+        left = f"{rest} other flight{'s' * (rest > 1)}"
         cheapest = out["others"][0].get("price") if not show and out.get("others") else None
         if show:
-            yield f"{more}: a higher --limit shows them"
+            yield f"{left}: a higher --limit shows them"
         else:
             price = f" from {out['currency']} {cheapest:.0f}" if cheapest is not None else ""
-            yield f"{more}{price}: --limit 5 shows {'them' if rest > 1 else 'it'}"
+            yield f"{left}{price}: {more} shows {'them' if rest > 1 else 'it'}"
 
 
 def _blocks(out, show):

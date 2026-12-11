@@ -922,7 +922,7 @@ class Terminal(Base):
 
     BAD_INPUT = (("search", "XXQ", "MAD", "2027-03-01"), ("search", "BUE", "MAD", "2027-03-01"),
                  ("search", "EZE", "MAD", "03/01/2027"), ("search", "EZE", "MAD", "2026-01-01"),
-                 ("search", "EZE", "EZE", "2027-03-01"), ("search", "EZE", "MAD", "mar-jun"),
+                 ("search", "EZE", "EZE", "2027-03-01"), ("dates", "EZE", "MAD", "mar-jun"),
                  ("dates", "EZE", "MAD", "2027-03-01", "2027-03-20", "--stay", "14-30"), ("meta", "XXQ", "MAD", "2027-03-01"))
 
     def test_error_text_goes_to_stderr_in_the_words_of_the_terminal(self):
@@ -1047,74 +1047,79 @@ class Terminal(Base):
             with self.subTest(text):
                 self.assertEqual(__main__._months(text), days)
 
-    def test_month_search_sweeps_the_months_then_searches_the_cheapest_dates_in_turn(self):
-        sweep = {"currency": "USD", "count": 2, "sellers": "all", "all_sellers_in": 0, "cost": 2, "dates": [
-            {"date": "2027-03-02", "return": "2027-03-16", "price": 640.0},
-            {"date": "2027-03-09", "return": "2027-03-25", "price": 655.0}]}
-        later = dict(ONE_ROW, flights=[dict(ONE_ROW["flights"][0], price=655.0, out=dict(
-            ONE_ROW["flights"][0]["out"], route="EZE-SCL-BOS", depart="2027-03-09 05:50", arrive="2027-03-10 08:30",
-            hours=26.7, layovers=[{"airport": "SCL", "minutes": 600}]))])
-        with mock.patch.object(tools, "cheapest_dates", return_value=sweep) as dates, \
-                mock.patch.object(tools, "search_flights", side_effect=[ONE_ROW, later]) as flights:
-            printed = self.terminal("search", "EZE", "BOS", "mar", "--stay", "14-16", "--dates", "2").splitlines()
-        self.assertEqual(dates.call_args, mock.call("EZE", "BOS", "2027-03-01", "2027-03-31", trip_days=14,
-                                                    max_trip_days=16, limit=2))
-        self.assertEqual(flights.call_args_list, [mock.call("EZE", "BOS", "2027-03-02", "2027-03-16", limit=1),
-                                                  mock.call("EZE", "BOS", "2027-03-09", "2027-03-25", limit=1)])
-        self.assertEqual(printed[:3], ["Tue 02 Mar → Tue 16 Mar", "",
-                                       "1  USD 720  JetSMART  ·  Google Flights (the link lists where to buy)  ·  "
-                                       "bags not reported"])
-        self.assertEqual(printed[3], "   Out   Thu 10 Dec  05:50 EZE → 20:30 BOS     16h42  nonstop            JA709")
-        at = printed.index("Tue 09 Mar → Thu 25 Mar")
-        self.assertEqual(printed[at + 3], "   Out   Tue 09 Mar  05:50 EZE → 08:30 BOS +1  26h42  1 stop: SCL 10h00  JA709")
-        self.assertIn("1 option · USD for 1 adult", printed[at:])
-
     MONTH = {"currency": "USD", "count": 2, "sellers": "all", "all_sellers_in": 0, "cost": 2, "dates": [
         {"date": "2027-03-02", "price": 640.0}, {"date": "2027-03-09", "price": 655.0}]}
     LATE = {"error": {"type": "google_timeout", "message": "Google did not answer", "hint": "Retry in a minute"}}
 
-    def month(self, *replies, flags=(), sweep=MONTH):
+    def details(self, *replies, flags=(), sweep=MONTH):
         with mock.patch.object(tools, "cheapest_dates", return_value=sweep), \
                 mock.patch.object(tools, "search_flights", side_effect=replies):
-            return self.terminal("search", "EZE", "BOS", "mar", "--dates", "2", *flags)
+            return self.terminal("dates", "EZE", "BOS", "mar", "--details", "2", *flags)
 
-    def test_month_search_failure_of_one_date_is_told_and_the_other_still_answers(self):
+    def test_details_searches_the_cheapest_dates_in_turn_and_shows_them_below_the_list(self):
+        sweep = dict(self.MONTH, count=3, dates=[
+            {"date": "2027-03-02", "return": "2027-03-16", "price": 640.0},
+            {"date": "2027-03-09", "return": "2027-03-25", "price": 655.0},
+            {"date": "2027-03-11", "return": "2027-03-27", "price": 671.0}])
+        many = dict(ONE_ROW, others=[OTHER], others_total=315)
+        for days in (["mar"], ["2027-03-01", "2027-03-31"]):
+            with self.subTest(days), mock.patch.object(tools, "cheapest_dates", return_value=sweep) as dates, \
+                    mock.patch.object(tools, "search_flights", side_effect=[many, ONE_ROW]) as flights:
+                printed = self.terminal("dates", "EZE", "BOS", *days, "--stay", "14-16", "--details", "2").splitlines()
+            self.assertEqual(dates.call_args, mock.call(origin="EZE", destination="BOS", start_date="2027-03-01", limit=10,
+                                                        end_date="2027-03-31", trip_days=14, max_trip_days=16))
+            self.assertEqual(flights.call_args_list, [mock.call("EZE", "BOS", "2027-03-02", "2027-03-16", limit=1),
+                                                      mock.call("EZE", "BOS", "2027-03-09", "2027-03-25", limit=1)])
+            self.assertEqual([line[:30] for line in printed[:6]], [
+                "1  Tue 02 Mar → Tue 16 Mar  US", "2  Tue 09 Mar → Thu 25 Mar  US", "3  Thu 11 Mar → Sat 27 Mar  US", "",
+                "3 dates · USD for 1 adult", ""])
+            self.assertEqual(sum(line.startswith("1  USD 720") for line in printed), 2)
+            # --limit counts dates here
+            self.assertIn("315 other flights from USD 980: flights search EZE BOS 2027-03-02 2027-03-16 --limit 5 shows them",
+                          "\n".join(printed))
+
+    def test_details_are_only_for_who_asks_and_list_as_many_dates(self):
+        for flags, limit in (([], 10), (["--limit", "1", "--details", "2"], 2)):
+            with self.subTest(flags), mock.patch.object(tools, "cheapest_dates", return_value=self.MONTH) as dates, \
+                    mock.patch.object(tools, "search_flights", return_value=ONE_ROW) as flights:
+                self.terminal("dates", "EZE", "BOS", "mar", *flags)
+                self.assertEqual((dates.call_args.kwargs["limit"], flights.call_count), (limit, 2 * bool(flags)))
+
+    def test_details_in_json_go_inside_each_date(self):
+        sweep = dict(self.MONTH, dates=[*self.MONTH["dates"], {"date": "2027-03-11", "price": 671.0}])
+        replied = json.loads(self.details(ONE_ROW, self.LATE, flags=("--json",), sweep=sweep))
+        first, second, third = sweep["dates"]
+        self.assertEqual(replied, dict(sweep, dates=[dict(first, search=ONE_ROW), dict(second, search=self.LATE), third]))
+
+    def test_details_failure_of_one_date_is_told_and_the_other_still_answers(self):
         for replies in ((ONE_ROW, self.LATE), (self.LATE, ONE_ROW)):
             with self.subTest(replies):
-                printed = self.month(*replies)
+                printed = self.details(*replies)
                 failed = "Tue 09 Mar" if replies[1] is self.LATE else "Tue 02 Mar"
                 self.assertEqual(self.code, 0)
-                self.assertIn("1 option · USD for 1 adult", printed)
-                self.assertNotIn(failed, printed)
+                self.assertEqual(printed.count("1  USD 720"), 1)
                 self.assertEqual(self.err.splitlines(), [f"flights: {failed}: Google did not answer", "Retry in a minute"])
-                replied = json.loads(self.month(*replies, flags=("--json",)))
-                self.assertEqual((self.code, replied["searches"]), (0, list(replies)))
 
-    def test_month_search_failure_of_every_date_or_of_the_sweep_is_a_failure(self):
+    def test_details_failure_of_every_date_or_of_the_sweep_is_a_failure(self):
         late_bad = {"error": {"type": "invalid_request", "message": "That day is over"}}
         for flags in ((), ("--json",)):
             for replies, sweep, code in (((self.LATE, self.LATE), self.MONTH, 1), ((late_bad, self.LATE), self.MONTH, 2),
                                          ((), self.LATE, 1)):
                 with self.subTest(replies, flags=flags):
-                    printed = self.month(*replies, flags=flags, sweep=sweep)
+                    printed = self.details(*replies, flags=flags, sweep=sweep)
                     self.assertEqual(self.code, code)
                     if not flags:
-                        self.assertEqual(printed, "")
+                        self.assertEqual("2 dates · USD" in printed, sweep is self.MONTH)
                         self.assertIn("Google did not answer", self.err)
 
-    def test_month_search_failure_is_not_a_date_without_flights(self):
+    def test_details_failure_is_not_a_date_without_flights(self):
         none = {"error": {"type": "no_flights", "message": "Google has no flights", "hint": "Try nearby dates"}}
-        printed = self.month(none, self.LATE)
+        printed = self.details(none, self.LATE)
         self.assertEqual(self.code, 0)
-        self.assertIn("Google has no flights. Try nearby dates", printed)
+        self.assertIn("\n\nTue 02 Mar: Google has no flights. Try nearby dates\n", printed)
 
-    def test_month_search_takes_no_return_and_the_month_flags_take_months(self):
-        for argv in (["mar", "2027-04-01"], ["2027-03-01", "--stay", "14"], ["2027-03-01", "--dates", "2"]):
-            with self.subTest(argv), self.assertRaises(SystemExit):
-                self.terminal("search", "EZE", "BOS", *argv)
-
-    def test_month_search_over_93_days_says_how_to_split_it(self):
-        self.assertEqual(self.terminal("search", "EZE", "BOS", "mar-jun"), "")
+    def test_months_over_93_days_say_how_to_split_them(self):
+        self.assertEqual(self.terminal("dates", "EZE", "BOS", "mar-jun"), "")
         self.assertEqual(self.err.splitlines()[-1], "Split the range into searches of 93 dates or fewer")
 
     def test_block_other_times_and_others_stay_lines_in_json_after_a_text_search(self):
