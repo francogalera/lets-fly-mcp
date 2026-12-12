@@ -253,7 +253,7 @@ class Joined(Base):
     def test_dates_skipped_after_blocked_pages_are_missing_too(self):
         outcomes = [search._Day("2027-03-01", price=("2027-03-01", None, 100)), search._Day("2027-03-02"),
                     search._Day("2027-03-03", attempted=False, failure="skipped after repeated blocked pages")]
-        self.assertEqual(search._collect(outcomes, 3, 1)[1:], (["2027-03-03"], 0))
+        self.assertEqual(search._collect(outcomes, 3, 1)[1:], (["2027-03-03"], 0, []))
 
     def steps(self, tool, *args, **arguments):
         """What the terminal's line says while tool runs."""
@@ -305,7 +305,7 @@ class Joined(Base):
                              prices[pair], 110)])
         client.fetch = fetch
         query, sweep_days, stays = params.date_search("AEP", "MDZ", "2027-03-01", "2027-03-03", 7, 1, "ANY", "USD", 8)
-        rows, missing, partial = search.dates(query, sweep_days, stays)
+        rows, missing, partial, _ = search.dates(query, sweep_days, stays)
         self.assertEqual(sorted(asked), sorted(prices))
         self.assertEqual(sorted(rows), [("2027-03-01", "2027-03-08", 100), ("2027-03-01", "2027-03-09", 95),
                                         ("2027-03-02", "2027-03-09", 120)])
@@ -386,6 +386,19 @@ class Joined(Base):
         lines = err.getvalue().splitlines()
         self.assertEqual([json.loads(line)["type"] for line in lines], ["google_connection"])
         self.assertFalse([line for line in lines if links.LINE.fullmatch(line)])
+
+    def test_google_verifying_beside_metasearch_fares_has_its_own_note(self):
+        def marked(url):
+            raise client.SearchVerifying("Google did not send the results on 4 tries in a row", hint="Search again")
+        client.fetch = marked
+        self.serve(fake.Session(meta_one_way()))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            out = self.search()
+        self.assertEqual([r["price"] for r in out["flights"]], [82.13])
+        self.assertEqual(out["note"], "Google did not answer, so its fares and the price reference are missing; "
+                                      "searching the same trip again now usually brings them")
+        self.assertEqual([json.loads(line)["type"] for line in err.getvalue().splitlines()], ["google_verifying"])
 
     def test_google_only_an_empty_sweep_says_no_seller_was_searched_live(self):
         client.fetch = lambda url: page([])

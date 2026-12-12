@@ -5,7 +5,6 @@ import base64
 import binascii
 import contextlib
 import hashlib
-import http.client
 import json
 import os
 import random
@@ -18,7 +17,7 @@ import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from letsfly import airports, links, models, shared
+from letsfly import airports, egress, links, models, shared
 from letsfly.decode import _overnight
 from letsfly.errors import FlightsError
 from letsfly.models import Itinerary, Layover, Leg, ParseError
@@ -516,18 +515,11 @@ def _get(path, params, headers=None, timeout=TIMEOUT):
 
 
 def _proxy(method, path):
-    """The proxy's budget reply for this IP, or None when it cannot give one. http.client reads no proxy env, so
-    HTTP_PROXY does not route it elsewhere."""
+    """The proxy's budget reply for this IP, or None when it cannot give one."""
+    answer = egress.send(method, path)
     try:
-        connection = http.client.HTTPConnection("proxy", 3128, timeout=10)
-        try:
-            connection.request(method, path)
-            response = connection.getresponse()
-            body = response.read()
-        finally:
-            connection.close()
-        reply = json.loads(body) if response.status == 200 else None
-    except Exception:
+        reply = json.loads(answer[1]) if answer and answer[0] == 200 else None
+    except ValueError:
         return None
     if not isinstance(reply, dict) or type(reply.get("used_last_hour")) is not int:
         return None

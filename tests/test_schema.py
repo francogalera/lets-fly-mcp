@@ -143,7 +143,8 @@ class OutputSchema(unittest.TestCase):
         sources = [f"{source}{what}" for source in ("google", "metasearch")
                    for what in ("", "_timeout", "_connection", "_certificate", "_http", "_page")]
         codes = {0: ["no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out"],
-                 1: ["internal", "unknown_tool", "metasearch_blocked", "metasearch_challenge", *sources],
+                 1: ["internal", "unknown_tool", "metasearch_blocked", "metasearch_challenge", "google_verifying",
+                     *sources],
                  2: ["invalid_arguments", "invalid_input", "invalid_request", "unknown_airport", "city_code",
                      "google_rejected"]}
         self.assertEqual({kind for listed in codes.values() for kind in listed}, set(typing.get_args(errors.Kind)))

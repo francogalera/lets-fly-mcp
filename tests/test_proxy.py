@@ -160,6 +160,33 @@ class ProxyRoutes(Base):
         self.ip, self.now = IP, NOW + 60
         self.assertEqual(self.counted("GET", "/budget"), {"used_last_hour": 2})
 
+    def test_redirect_route_logs_one_line_without_query_and_never_traces(self):
+        reported = "/google/redirect?status=302&to=www.google.com%2Fsorry%2Findex%3Fcontinue%3Dx"
+        first, body, out = self.call("POST", reported)
+        self.assertEqual((first, body, out),
+                         ("HTTP/1.1 200 OK", {}, ["REDIRECT 302:www.google.com/sorry/index flights-1-1"]))
+        self.assertEqual(self.traces, 0)
+
+    def test_redirect_route_refuses_a_status_that_is_no_redirect(self):
+        for query in ("status=200&to=x", "status=3xx&to=x", "status=%C2%B3%C2%B3%C2%B3&to=x", "to=x", "status=302"):
+            with self.subTest(query):
+                first, _, out = self.call("POST", f"/google/redirect?{query}")
+                self.assertEqual((first, out), ("HTTP/1.1 400 Bad Request", []))
+
+    def test_redirect_route_keeps_a_hostile_target_on_one_escaped_line(self):
+        _, _, out = self.call("POST", "/google/redirect?status=301&to=evil%0ABUDGET%20block%209.9.9.9%0A%20x")
+        self.assertEqual(out, ["REDIRECT 301:evil\\x0aBUDGET\\x20block\\x209.9.9.9\\x0a\\x20x flights-1-1"])
+
+    def test_redirect_route_logs_60_per_rolling_hour(self):
+        for i in range(60):
+            self.now = NOW + 50 * i
+            self.assertEqual(self.call("POST", "/google/redirect?status=302&to=a")[0], "HTTP/1.1 200 OK")
+        self.now = NOW + 3590
+        self.assertEqual(self.call("POST", "/google/redirect?status=302&to=a")[:3:2],
+                         ("HTTP/1.1 429 Too Many Requests", []))
+        self.now = NOW + 3600
+        self.assertEqual(self.call("POST", "/google/redirect?status=302&to=a")[0], "HTTP/1.1 200 OK")
+
     def test_one_annotation_per_second_per_kind(self):
         self.call("POST", "/budget/spend")
         self.now = NOW + 0.5
