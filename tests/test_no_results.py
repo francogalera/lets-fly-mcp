@@ -139,6 +139,30 @@ class Horizon(Pages):
         self.assertTrue(message.startswith("None of the 4 pages loaded"), message)
 
 
+class Verifying(Pages):
+    HINT = "Search again now: the next try usually works"
+
+    def marked_on(self, *dates):
+        def fetch(url):
+            if days(url) & set(dates):
+                raise client.SearchVerifying("Google did not send the results on 4 tries in a row", hint=self.HINT)
+            return page([NIGHT])
+        client.fetch = fetch
+
+    def test_verifying_dates_are_named_apart_in_the_note(self):
+        self.marked_on("2026-12-01", "2026-12-03")
+        out = tools.google_dates("EZE", "MIA", "2026-12-01", "2026-12-03")
+        self.assertEqual(out["missing_dates"], ["2026-12-01", "2026-12-03"])
+        self.assertIn("Google did not send results for 2026-12-01 and 2026-12-03; searching those dates again usually "
+                      "loads them", out.get("note", ""))
+
+    def test_verifying_on_every_date_is_google_verifying_with_its_hint_and_no_consent_hint(self):
+        self.marked_on("2026-12-01", "2026-12-02", "2026-12-03")
+        error = tools.google_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]
+        self.assertEqual((error["type"], error["message"], error.get("hint")),
+                         ("google_verifying", "None of the 3 dates loaded. Why: SearchVerifying: Google did not send "
+                          "the results on 4 tries in a row", self.HINT))
+
 class UnreadableRow(Pages):
     def test_a_row_too_short_to_read_is_skipped_and_the_others_stay(self):
         short = [[None, "a detail with two fields"], [[1]], None, None, None]

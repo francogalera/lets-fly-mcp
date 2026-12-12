@@ -482,6 +482,11 @@ def google_dates(origin, destination, start_date, end_date, trip_days=None, adul
     return _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live=False)
 
 
+def _and(items):
+    """a, b and c."""
+    return " and ".join([", ".join(items[:-1]), items[-1]] if len(items) > 1 else items)
+
+
 def _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live,
            max_trip_days=None):
     query, days, stays = params.date_search(origin, destination, start_date, end_date, trip_days, adults, max_stops,
@@ -502,6 +507,9 @@ def _dates(origin, destination, start_date, end_date, trip_days, adults, max_sto
         out["missing_dates"] = found.missing
     elif not rows and not found.note:
         notes.append("Every page loaded and none had fares for these dates")
+    if found.verifying:
+        notes.append(f"Google did not send results for {_and(found.verifying)}; searching those dates again usually "
+                     "loads them")
     if found.partial:
         notes.append(f"Some stays failed to load on {found.partial} date{'s' * (found.partial > 1)}")
     if found.note:

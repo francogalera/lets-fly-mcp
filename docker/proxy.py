@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Egress proxy, the core's only way out: HTTPS to the allowed hosts only, each attempt logged to stdout as
 `UTC-datetime ALLOW|BLOCK|ERROR|TRACE host:port session`. Also answers the metasearch budget routes over plain HTTP,
-from the shared file plus its own annotations, each printed as `BUDGET KIND IP` for bin/flights. Exits when
+from the shared file plus its own annotations, each printed as `BUDGET KIND IP` for bin/flights, and logs the redirects
+the core reports and did not follow as `UTC-datetime REDIRECT status:host/path session`. Exits when
 <SESSION>-core leaves its network. Usage: proxy.py PORT HOST[,HOST...] SESSION TRACE_HOST"""
 import calendar
 import ipaddress
@@ -14,11 +15,12 @@ import sys
 import threading
 import time
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 PORT, SESSION, TRACE_HOST, ALLOW = 0, "", "", set()
 BUDGET_FILE = "/budget.log"
 HOUR, BLOCK_TTL, TRACE_TTL, PER_HOUR = 3600, 13 * 3600, 60, 240
+REDIRECTS_PER_HOUR = 60
 RESET = 390
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 SHOWN = 255
@@ -30,6 +32,7 @@ budget_lock = threading.Lock()
 clock = time.time
 own = []
 measured = [None, 0.0]
+redirects = []
 failed = [0.0]  # when the last trace failed: a failing trace waits its timeout, so it is not tried again for TRACE_TTL
 
 
@@ -146,6 +149,23 @@ def budget(kind):
         return "200 OK", status(ip, now)
 
 
+def redirect(target):
+    """Logs a redirect the core reports, since inside the tunnel only the core sees it: its status and where it
+    pointed, never the query, which carries the search. Limited per hour so a looping core cannot flood the log."""
+    query = parse_qs(urlsplit(target).query)
+    status, to = query.get("status", [""])[0], query.get("to", [""])[0].split("?", 1)[0]
+    if not re.fullmatch(r"3[0-9][0-9]", status) or not to:
+        return "400 Bad Request", {"error": "a redirect needs a 3xx status and where it pointed"}
+    with budget_lock:
+        now = clock()
+        redirects[:] = [t for t in redirects if t > now - HOUR]
+        if len(redirects) >= REDIRECTS_PER_HOUR:
+            return "429 Too Many Requests", {"error": "too many redirects"}
+        redirects.append(now)
+    log("REDIRECT", f"{status}:{to}")
+    return "200 OK", {}
+
+
 def reply(client, code, body):
     data = json.dumps(body).encode()
     head = f"HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n"
@@ -179,6 +199,9 @@ def handle(client):
         method, target, _ = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ", 2)
         if (method, target) in ROUTES:
             reply(client, *budget(ROUTES[method, target]))
+            return
+        if method == "POST" and urlsplit(target).path == "/google/redirect":
+            reply(client, *redirect(target))
             return
         if method != "CONNECT":
             # Plain HTTP: log only the host, the URL may carry the whole search

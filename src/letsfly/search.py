@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from letsfly import decode, models, page, params, progress, tfs
-from letsfly.client import SearchError, SearchRejected, SearchUnreadable
+from letsfly.client import NO_PAYLOAD, VERIFYING_HINT, SearchError, SearchRejected, SearchUnreadable, SearchVerifying
 from letsfly.errors import FlightsError
 
 POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix="letsfly")
@@ -13,7 +13,6 @@ TOP_N = 5
 MAX_DATES = 93
 # Pages without ds:1, before any date loaded, that abandon a sweep: a blocked client fails every date alike
 BLOCKED_PAGES_LIMIT = 5
-NO_PAYLOAD = "the results page had no ds:1 data: Google changed the page, or sent a consent or blocking page"
 CONSENT_HINT = ". From an EU/EEA IP Google may serve its consent page, which has no results"
 # The fields of a Search that filter Google's itineraries, with the tool parameter that sets each
 FILTERS = {"airlines": "airlines", "window": "departure_window", "return_window": "return_window", "stops": "max_stops",
@@ -280,6 +279,7 @@ class _Day:
     price: tuple | None = None
     # Its page never loaded: no ds:1, or Google's own error on every try
     blocked: bool = False
+    verifying: bool = False
 
 
 @dataclass
@@ -292,7 +292,8 @@ class _Health:
 
 def dates(search, days, stays=(None,)):
     """Cheapest price per departure day and stay (None: one way), one page each: ([(day, return day or None, price)],
-    days with no price and a page that failed, how many have a price and a page that failed)."""
+    days with no price and a page that failed, how many have a price and a page that failed, and the days with no price
+    whose every failed page was Google asking to verify the session)."""
     if len(days) > MAX_DATES:
         raise models.ValidationError(
             f"The range has {len(days)} dates and the limit is {MAX_DATES}: each date costs a whole Google page",
@@ -323,7 +324,8 @@ def _price_day(search, day, trip_days, health):
             # Google's own error on every try blocks a sweep as much as a page without ds:1
             with health.lock:
                 health.blocked += 1
-            return _Day(day.isoformat(), failure=f"{type(e).__name__}: {e}", blocked=True)
+            return _Day(day.isoformat(), failure=f"{type(e).__name__}: {e}", blocked=True,
+                        verifying=isinstance(e, SearchVerifying))
         if data is None:
             with health.lock:
                 health.blocked += 1
@@ -364,6 +366,7 @@ def _collect(outcomes, total, skipped, what="dates"):
     tripped = skipped > 0
     everything_failed = bool(attempted) and len(failed) == len(attempted)
     blocked = bool(failed) and all(day.blocked for day in failed)
+    verifying = bool(failed) and all(day.verifying for day in failed)
     error = SearchUnreadable if blocked or tripped else SearchError
     why = "; ".join(reasons)
     if not results and (everything_failed or tripped):
@@ -375,6 +378,8 @@ def _collect(outcomes, total, skipped, what="dates"):
             message += (f". Stopped after {len(attempted)} of {total} {what}, {skipped} skipped: when no page at all "
                         "loads, every date fails the same way and each one costs several requests")
         # The consent page is one of the pages without ds:1, so the hint needs some of those
+        if verifying:
+            raise SearchVerifying(message, hint=VERIFYING_HINT)
         no_payload = any(day.failure == NO_PAYLOAD for day in failed)
         raise error(message + (CONSENT_HINT if (blocked or tripped) and no_payload else ""))
     if not results and failed and len(failed) >= loaded:
@@ -383,4 +388,5 @@ def _collect(outcomes, total, skipped, what="dates"):
             f"the {loaded} that loaded are too few to say there are no flights. Why: {why}")
     # Every day with a failure: one skipped was not attempted, and is as unknown
     priced, unread = {day for day, _, _ in results}, {day.day for day in outcomes if day.failure}
-    return results, sorted(unread - priced), len(unread & priced)
+    other = {day.day for day in outcomes if day.failure and not day.verifying}
+    return results, sorted(unread - priced), len(unread & priced), sorted(unread - priced - other)

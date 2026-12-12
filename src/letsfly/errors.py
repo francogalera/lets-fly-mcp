@@ -6,9 +6,10 @@ from typing import Annotated, Literal, NotRequired, TypedDict
 
 Kind = Literal["internal", "invalid_arguments", "unknown_tool", "unknown_airport", "city_code", "invalid_input",
                "invalid_request", "google", "google_timeout", "google_connection", "google_certificate", "google_http",
-               "google_page", "google_rejected", "no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out",
-               "metasearch", "metasearch_timeout", "metasearch_connection", "metasearch_certificate", "metasearch_http",
-               "metasearch_page", "metasearch_blocked", "metasearch_challenge"]
+               "google_page", "google_verifying", "google_rejected", "no_flights", "no_return_flights",
+               "no_round_trip_fare", "filtered_out", "metasearch", "metasearch_timeout", "metasearch_connection",
+               "metasearch_certificate", "metasearch_http", "metasearch_page", "metasearch_blocked",
+               "metasearch_challenge"]
 
 NOTHING = ("no_flights", "no_return_flights", "no_round_trip_fare", "filtered_out")
 BAD_INPUT = ("invalid_arguments", "invalid_input", "invalid_request", "unknown_airport", "city_code", "google_rejected")

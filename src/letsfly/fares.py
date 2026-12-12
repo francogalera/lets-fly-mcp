@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date
 
-from letsfly import airports, errors, metasearch, progress, search
+from letsfly import airports, client, errors, metasearch, progress, search
 
 # Google's cheapest dates miss those where an agency undercuts it, so the dates other users found cheapest join them
 GOOGLE_TOP, STORED_TOP = 3, 2
@@ -57,6 +57,8 @@ class Dates:
     missing: list
     # Dates with a price but a stay whose page failed
     partial: int = 0
+    # Missing dates whose pages failed only on Google's verification
+    verifying: list = field(default_factory=list)
     lowest: dict = field(default_factory=dict)
     ties: dict = field(default_factory=dict)
     cost: int = 0
@@ -296,6 +298,9 @@ def flights(query, max_stops, cabin, live):
         notes.append("Some sellers had not answered after 30 s")
     if live and not legs:
         notes.append(_unpriced(query))
+    elif live and not every and not pause and isinstance(google_error, client.SearchVerifying) and not meta_error:
+        notes.append("Google did not answer, so its fares and the price reference are missing; searching the same "
+                     "trip again now usually brings them")
     elif live and not every and not pause:
         notes.append(_why_some(meta_error or google_failed, reference=google_failed))
     return Found(join(fares), shared, reference, result["matrix"] if result else [], cost, every, pause, notes,
@@ -335,10 +340,10 @@ def _filtered_out(max_stops, codes, hours, limits):
 def dates(query, days, stays, adults, max_stops, live):
     """Google's sweep of the range over every stay, one row per date at its cheapest stay, then its best dates
     confirmed live on every seller. live=False sweeps alone."""
-    pairs, missing, partial = search.dates(query, days, stays)
+    pairs, missing, partial, verifying = search.dates(query, days, stays)
     sweep, ties = _per_date(pairs)
     trip = _trip(query) if live and sweep else None
-    out = Dates(sweep, missing, partial, ties=ties)
+    out = Dates(sweep, missing, partial, ties=ties, verifying=verifying)
     if trip:
         out.lowest, out.cost, out.every, out.pause, error = LIVE.submit(_confirm, trip, sweep, stays, adults, max_stops).result()
         if error:
