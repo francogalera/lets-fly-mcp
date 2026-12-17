@@ -1,14 +1,27 @@
 version: 2
 updates:
+  # The cooldown gives a bad release time to be found and pulled. Security updates do not wait for it
   - package-ecosystem: pip
     directory: /docker
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+      semver-minor-days: 14
+      semver-major-days: 30
   - package-ecosystem: docker
     directory: /docker
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     ignore:
       # The Dockerfile puts letsfly in python3.12's site-packages
       - dependency-name: python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
