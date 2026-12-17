@@ -2,7 +2,6 @@
 IP; polls, pulls and GraphQL are free. The host is named here and in bin/flights only.
 Flow, as the web runs it: the results page's query, search, meta every EVERY s until "final", one pull."""
 import base64
-import binascii
 import contextlib
 import hashlib
 import json
@@ -31,6 +30,8 @@ EVERY = 0.5
 POLLS = 60
 CACHE_FOR = timedelta(minutes=15)
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# IDNA lets a name of any length and most ASCII characters through, and the agent reads the host as text
+HOST = re.compile(r"(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
 SAFE_STREAK = 240
 RESET = 390
 ORIGIN = {"MISS", "EXPIRED", "REVALIDATED", "BYPASS", "DYNAMIC"}
@@ -249,7 +250,7 @@ def _page(legs, round_trip):
 
 def _days(rows):
     return sorted((r["created"], round(r["avg_price"], 2)) for r in rows
-                  if isinstance(r, dict) and _amount(r.get("avg_price")) and r.get("created"))
+                  if isinstance(r, dict) and _amount(r.get("avg_price")) and DAY.fullmatch(str(r.get("created"))))
 
 
 def spent():
@@ -431,7 +432,11 @@ def text(value):
 
 
 def _time(value):
-    return datetime.strptime(value[:16], "%Y-%m-%d %H:%M")
+    try:
+        return datetime.strptime(value[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        # No cause: strptime's message repeats the text it was sent, and --json prints an error's cause
+        raise MetasearchUnreadable("The metasearch sent a flight time that could not be read") from None
 
 
 def _all(flags):
@@ -462,22 +467,28 @@ def _amount(value):
 
 def _link(encoded):
     """The seller's page and its host, (None, None) when there is none: base64 with its % escaped; relative ones hang
-    from the web. A POST redirect is no link, nor is one whose host IDNA refuses, since it could not be shown."""
+    from the web. A POST redirect is no link, nor is a url that is not plain https or whose host is not a DNS name in
+    ASCII or punycode, since neither could be shown, or would be shown as another name."""
     if not encoded:
         return None, None
     raw = urllib.parse.unquote(encoded)
     try:
         url = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode()
-    except (binascii.Error, UnicodeDecodeError):
+    except ValueError:
         return None, None
     if url.startswith("/flights/postredir"):
         return None, None
     url = WEB + url if url.startswith("/") else url
-    if not url.startswith("https://"):
+    if not links.valid(links.key(url), url):
         return None, None
     try:
-        site = urllib.parse.urlsplit(url).hostname.encode("idna").decode()
+        host = urllib.parse.urlsplit(url).hostname
+        site = host.encode("idna").decode()
+        # Python has the IDNA of 2003, which turns ß into ss, and a browser opens the name with its ß
+        same = host.isascii() or site.encode().decode("idna") == host
     except (AttributeError, UnicodeError, ValueError):
+        return None, None
+    if not same or not HOST.fullmatch(site):
         return None, None
     return links.short(url), site
 

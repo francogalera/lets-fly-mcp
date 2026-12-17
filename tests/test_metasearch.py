@@ -22,6 +22,7 @@ from letsfly import __main__, client, links, metasearch, models, shared, tools
 
 NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
 TRIP = [("EZE", "MAD", "2027-04-14"), ("MAD", "EZE", "2027-04-28")]
+DIRTY = ["https://seller.test/a b\x1b[2J", "https://seller.test/\x1b[31mx", "https://evil\x1bc.com/pay"]
 
 
 def strings(x):
@@ -132,15 +133,23 @@ class Search(Base):
         self.assertEqual(glued.link, metasearch.WEB + "/flights/getredir?u=x")
         self.assertIsNone(operated.link)
 
-    def test_each_link_names_the_site_it_opens_and_a_host_that_cannot_be_shown_is_no_link(self):
+    def test_each_link_names_the_site_it_opens_and_a_dirty_link_or_host_is_no_link(self):
+        longest = ".".join(["a" * 63] * 3 + ["b" * 61])
         cases = {"https://seller.test/book": "seller.test",
                  "https://www.despegar.com.ar@evil.test/pay": "evil.test",
                  "https://\u0430pple.com/pay": "xn--pple-43d.com",
                  "/flights/getredir?u=x": "www.turismocity.com.ar",
                  "https://" + "a" * 64 + ".test/pay": None,
-                 "http://seller.test/book": None}
+                 "http://seller.test/book": None,
+                 **dict.fromkeys(DIRTY),
+                 "https://seller.test/book\n": None,
+                 "https://evil.test\\@good.test/pay": None,  # a browser reads the \ as / and opens evil.test
+                 "https://a_b.test/pay": None,
+                 "https://swi\u00df.com/pay": None,  # it would show as swiss.com, and a browser opens xn--swi-7ka.com
+                 f"https://{longest}/pay": longest,
+                 f"https://{longest}b/pay": None}
         for url, site in cases.items():
-            with self.subTest(url):
+            with self.subTest(ascii(url)):
                 metasearch._cache.clear()
                 self.serve(fake.Session(result=fake.body([fake.itinerary(
                     [fake.segment([fake.flight("JA3078", "AEP", "MDZ", "2027-03-05 20:00", "2027-03-05 21:50")], 110)],
@@ -148,6 +157,20 @@ class Search(Base):
                 offer, = metasearch.search([("AEP", "MDZ", "2027-03-05")], 1, "ECONOMY")[0]["offers"]
                 self.assertEqual(offer.site, site)
                 self.assertEqual(offer.link is None, site is None)
+
+    def test_a_link_that_cannot_be_decoded_costs_only_itself(self):
+        for encoded in "%C3%A9", "a", "%2F%2F8%3D":  # not ASCII, not base64, not UTF-8
+            with self.subTest(encoded):
+                metasearch._cache.clear()
+                flights = [[fake.segment([fake.flight(code, "AEP", "MDZ", "2027-03-05 20:00", "2027-03-05 21:50")], 110)]
+                           for code in ("JA3078", "JA3080")]
+                odd, good = fake.itinerary(flights[0], [("Odd", 80.0)]), fake.itinerary(flights[1], [("Good", 90.0)])
+                odd["bestPrice"]["base64"] = encoded
+                self.serve(fake.Session(result=fake.body([odd, good])))
+                offers = metasearch.search([("AEP", "MDZ", "2027-03-05")], 1, "ECONOMY")[0]["offers"]
+                self.assertEqual([(o.sellers, o.link, o.site) for o in offers],
+                                 [([("Odd", 80.0)], None, None),
+                                  ([("Good", 90.0)], "https://seller.test/book", "seller.test")])
 
     def test_each_direction_keeps_legs_layovers_and_separate_tickets(self):
         _, glued, operated = metasearch.search(TRIP, 1, "ECONOMY")[0]["offers"]
@@ -594,6 +617,12 @@ class FlightsTool(Base):
         self.assertNotIn("price_reference", out)
         self.assertNotIn("statsLast90", self.session.calls[0][1]["query"])
 
+    def test_a_history_row_without_a_real_day_is_left_out(self):
+        self.serve(fake.Session(graph={"statsLast90": [{"avg_price": 900, "created": "2026-09-01"},
+                                                       {"avg_price": 800, "created": "\x1bc" + "x" * 500}]}))
+        self.assertEqual(self.run_tool()["price_reference"], {"from": "2026-09-01", "to": "2026-09-01", "days": 1,
+                                                              "latest": 900, "low": 900, "high": 900})
+
     def test_a_failing_history_leaves_the_search_whole(self):
         self.serve(fake.Session(graph={"statsLast90": fake.Response(status=400, text="{}")}))
         out = self.run_tool()
@@ -871,6 +900,24 @@ class Terminal(Base):
         self.assertTrue(printed[1].startswith("1  USD 82  Jet ]0;x SMART  ·  "), printed[1])
         self.assertEqual(printed[3], "   https://\u0430pple.com/pay  Evil [2J 31m Agency (xn--pple-43d.com)")
         self.assertFalse([c for c in "".join(printed) if unicodedata.category(c) in ("Cc", "Cf")])
+
+    def test_the_terminal_prints_the_seller_of_a_dirty_link_alone(self):
+        trips = [fake.itinerary([fake.segment([fake.flight(f"JA307{n}", "AEP", "MDZ", f"2027-03-05 1{n}:00",
+                                                           f"2027-03-05 1{n}:50")], 50)], [(f"Agency {n}", 80.0 + n)],
+                                url=url) for n, url in enumerate(DIRTY)]
+        self.serve(fake.Session(result=fake.body(trips)))
+        with mock.patch.object(links, "ON", True):
+            printed = self.terminal("meta", "AEP", "MDZ", "2027-03-05").splitlines()
+        self.assertEqual([line for line in printed if "Agency" in line], ["   Agency 0", "   Agency 1", "   Agency 2"])
+        self.assertFalse([c for c in "".join(printed) if unicodedata.category(c) in ("Cc", "Cf")])
+
+    def test_the_terminal_never_prints_a_flight_time_it_cannot_read(self):
+        trip = fake.itinerary([fake.segment([fake.flight("JA3078", "AEP", "MDZ", "2027-3-5 2:00\x1bc", "2027-03-05 21:50")],
+                                            110)], [("JetSMART", 82.13)])
+        self.serve(fake.Session(result=fake.body([trip])))
+        self.assertEqual(self.terminal("meta", "AEP", "MDZ", "2027-03-05"), "")
+        self.assertEqual((self.code, self.err), (1, "flights: The metasearch sent a flight time that could not be read\n"))
+        self.assertNotIn("cause", json.loads(self.terminal("meta", "AEP", "MDZ", "2027-03-05", "--json"))["error"])
 
     def test_block_a_metasearch_round_trip_is_numbered_with_its_seller_bags_and_aligned_legs(self):
         printed = self.terminal("meta", "EZE", "MAD", "2027-04-14", "2027-04-28").splitlines()

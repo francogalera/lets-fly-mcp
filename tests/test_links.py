@@ -247,6 +247,16 @@ class Server(unittest.TestCase):
                            (f"/{links.key(URL)}", f"evil.test:{port}")):
             self.assertEqual(self.get(path, host)[:2], (404, None), (path, host))
 
+    def test_a_link_with_a_control_character_is_neither_kept_nor_opened(self):
+        for char in "\x1b", "\x07", "\x7f", "\x9b":
+            url = f"https://seller.test/{char}[31mx"
+            with self.subTest(ascii(char)), tempfile.TemporaryDirectory() as root:
+                links.record(io.StringIO(line(url)), os.path.join(root, "x.tsv"), io.StringIO())
+                self.assertEqual(os.listdir(root), [])
+                with open(self.index, "a", encoding="utf-8") as f:  # as an older version kept it
+                    f.write(f"{links.key(url)}\t{url}\n")
+                self.assertEqual(self.get(f"/{links.key(url)}")[:2], (404, None))
+
     def test_a_line_still_being_written_waits(self):
         with open(self.index, "a", encoding="utf-8") as f:
             f.write(f"{links.key(SELLER)}\t{SELLER[:30]}")
