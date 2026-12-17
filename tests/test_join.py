@@ -3,6 +3,7 @@ fake session, joined into one list."""
 import contextlib
 import io
 import json
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -10,7 +11,7 @@ import fake_metasearch as fake
 from fake_pages import days, leg, page, row
 from test_decode import GLUED, NIGHT, REGIONAL
 from letsfly import client, decode, fares, links, params, progress, search, tools
-from test_metasearch import Base
+from test_metasearch import DIRTY, Base, strings
 
 DAY = "2027-03-05"
 SKY_JA = leg("JA3078", "AEP", "MDZ", f"{DAY} 20:00", f"{DAY} 21:50", "JetSMART")
@@ -324,6 +325,25 @@ class Joined(Base):
         self.assertEqual([(r["out"]["flights"], "link" in r) for r in out["flights"]], [("JA3078", True), ("AR1400", True)])
         line, = out["others"]
         self.assertEqual((line.split(" | ")[4].split()[1], line.split(" | ")[-1][:4]), ("JA3080", "http"))
+
+    def test_joined_a_dirty_link_or_host_leaves_only_short_links_in_the_reply(self):
+        spaced, escaped, hosted = DIRTY
+        good = "https://seller.test/book"
+        flights = [("JA3078", "20:00", "21:50", 80, spaced), ("JA3080", "10:00", "11:50", 80, hosted),
+                   ("JA3082", "08:00", "09:50", 80, good), ("LA100", "07:00", "08:50", 300, spaced),
+                   ("LA102", "07:30", "09:20", 310, escaped), ("LA104", "09:30", "11:20", 320, good)]
+        self.google([])
+        self.serve(fake.Session(fake.body([
+            fake.itinerary([fake.segment([fake.flight(code, "AEP", "MDZ", f"{DAY} {up}", f"{DAY} {down}")], 110)],
+                           [("Agency", price)], url=url) for code, up, down, price, url in flights])))
+        with mock.patch.object(links, "ON", True), contextlib.redirect_stderr(io.StringIO()):
+            out = self.search()
+        option, = out["flights"]
+        self.assertEqual((option["seller"], option["price"]), ("Agency", 80))
+        self.assertEqual((len(option["times"]), len(out["others"])), (2, 3))
+        self.assertEqual([s.split(" | ")[-1] for s in strings(out) if "://" in s],
+                         [f"{links.BASE}/{links.key(good)}"] * 2)
+        self.assertFalse([s for s in strings(out) if any(unicodedata.category(c) in ("Cc", "Cf") for c in s)])
 
     def test_joined_a_trip_in_the_cache_answers_every_seller_while_paused(self):
         self.serve(fake.Session(meta_one_way()))

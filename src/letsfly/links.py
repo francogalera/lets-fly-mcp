@@ -20,8 +20,8 @@ BASE = f"http://127.0.0.1:{PORT}"
 UNIT, LABEL = "flights-links.service", "lets-fly.links"
 # bin/flights turns short links on; without it links stay long (the tests)
 ON = os.environ.get("FLIGHTS_LINKS") == "1"
-# Surrogates are bytes that were not UTF-8, which no url holds
-LINE = re.compile(r"LINK ([a-z2-7]{8}) (https://[^\s\"'<>\\\ud800-\udfff]+)\n?")
+# Surrogates are bytes that were not UTF-8, which no url holds. Control characters act on a terminal that prints them
+LINE = re.compile(r"LINK ([a-z2-7]{8}) (https://[^\s\x00-\x1f\x7f-\x9f\"'<>\\\ud800-\udfff]+)\n?")
 ID = re.compile(r"/([a-z2-7]{8})")
 # progress.py's
 STEP = re.compile(r"STEP ([^\x00-\x1f\x7f-\x9f]*)\n")
@@ -38,7 +38,8 @@ def key(url):
 
 def valid(id, url):
     """A plain https url, and id is its hash."""
-    return bool(LINE.fullmatch(f"LINK {id} {url}")) and id == key(url)
+    # With LINE's own \n, so a url that ends in one does not pass as plain
+    return bool(LINE.fullmatch(f"LINK {id} {url}\n")) and id == key(url)
 
 
 def short(url):
