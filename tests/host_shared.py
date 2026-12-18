@@ -84,6 +84,8 @@ def main():
             session = first[0][:-len("-core")]
             assert list(core["NetworkSettings"]["Networks"]) == [session], "the shared core is on another network"
             assert docker("network", "inspect", session, "-f", "{{.Internal}}").strip() == "true", "its network goes out"
+            ipam = json.loads(docker("network", "inspect", session, "-f", "{{json .IPAM.Config}}") or "[]")
+            assert ipam and all("Subnet" in c and "Gateway" not in c for c in ipam), f"its network has a host address: {ipam}"
 
             for pause in (0, 0.05, 0.1, 0.15, 0.2, 0.3):
                 until(lambda: len(cores()) == 1, 5, "the session that ended is up")

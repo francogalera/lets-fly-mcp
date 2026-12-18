@@ -6,7 +6,7 @@ An MCP server that lets your AI agent search flights, and a `flights` command th
 
 ## Setup
 
-- **Install**: you need Docker, curl and python3. Run:
+- **Install**: you need Docker (Engine 28 or later), curl and python3. Run:
 
       curl -fsSL https://github.com/francogalera/lets-fly-mcp/releases/latest/download/release.py | python3 -I - update
 
@@ -53,7 +53,7 @@ Results carry short links, `http://127.0.0.1:18375/<id>`, because the agent some
 
 ## Security
 
-Each agent session gets its own internal network, a second one through which only its proxy goes out, and two read-only, unprivileged containers. The terminal's commands share one such set:
+Each agent session gets its own internal network, a second one through which only its proxy goes out, and two read-only, unprivileged containers. The internal network has no address on the host, so the core cannot reach services running there. Docker Engine before 28 gives it one: flights still runs, and warns when it installs and when a session starts. The terminal's commands share one such set:
 
 - **Core**: letsfly, the MCP server and the terminal commands, with no network of its own and nothing mounted.
 - **Proxy**: the only way out. It lets HTTPS through only to the allowed hosts and logs every attempt. Its one mount is a read-only file where the host logs each metasearch search, block and query (time, egress IP, session), so every session on this machine shares one budget per IP. It learns that IP from the metasearch's edge, with a request that spends no search and is logged like the rest.
