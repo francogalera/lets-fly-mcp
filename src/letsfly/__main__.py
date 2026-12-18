@@ -345,6 +345,9 @@ def _months(text):
 def _airports(out):
     for a in out["airports"]:
         yield f"{a['code']}  {a['name']}"
+    left = out["total"] - len(out["airports"])
+    if left > 0:
+        yield from _line((f"{left} other airport{'s' * (left > 1)}: a higher --limit shows them", GREY))
 
 
 if __name__ == "__main__":

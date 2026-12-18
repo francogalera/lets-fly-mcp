@@ -136,6 +136,7 @@ class Airport(TypedDict):
 
 class AirportsResult(TypedDict):
     airports: Annotated[list[Airport], "Best match first"]
+    total: Annotated[int, "How many airports matched, listed or not"]
 
 
 Code = Annotated[str, "One IATA airport code, or a city code the metasearch opens into its airports (BUE: EZE and AEP)"]
@@ -665,13 +666,17 @@ def _meta_reference(days):
 
 @tool()
 def find_airports(
-    query: Annotated[str, "IATA or ICAO code, city (also in Spanish: Londres), airport name or country"],
+    query: Annotated[str, "IATA or ICAO code, city (also in Spanish: Londres), airport name, region (Florida, Bali) or "
+                          "country"],
     limit: Annotated[int, Range(1, 20)] = 5,
 ) -> AirportsResult:
-    """Airports by IATA or ICAO code, city (Spanish names too: Londres), airport name or country, best match first.
-    A city with several airports, by name or by IATA city code (BUE, LON), lists all of them first. The flight tools
-    take those airport codes, never a city code."""
-    return {"airports": airports.search(query, limit)}
+    """Airports by IATA or ICAO code, city (Spanish names too: Londres), airport name, region or country, best match
+    first: a city, country or airport name before a region, and the busiest airports first. A city with several
+    airports, by name or by IATA city code (BUE, LON), lists all of them first. total counts every match: a higher
+    limit lists more, up to 20, and past that a narrower query (a city rather than its region) finds the rest. The
+    flight tools take those airport codes, never a city code."""
+    found, total = airports.search(query, limit)
+    return {"airports": found, "total": total}
 
 
 if __name__ == "__main__":

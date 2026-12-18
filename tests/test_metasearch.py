@@ -879,6 +879,13 @@ class Terminal(Base):
         self.err = err.getvalue()
         return out.getvalue()
 
+    def test_the_terminal_says_how_many_airports_are_left(self):
+        total = tools.find_airports("London")["total"]
+        printed = self.terminal("airports", "London", "--limit", "2").splitlines()
+        self.assertEqual([line[:3] for line in printed[:2]], ["LHR", "LGW"])
+        self.assertEqual(printed[2:], [f"{total - 2} other airports: a higher --limit shows them"])
+        self.assertNotIn("other airport", self.terminal("airports", "Tierra del Fuego"))
+
     def replied(self, tool, reply, *argv):
         """The text main prints for reply, as if tool had answered it."""
         with mock.patch.object(tools, tool, return_value=reply):

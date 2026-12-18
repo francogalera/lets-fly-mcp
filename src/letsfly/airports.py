@@ -1,6 +1,7 @@
-"""Known airports (OurAirports, public domain): reading the codes the user types, and finding airports by code,
-city, name or country."""
+"""Known airports (OurAirports, public domain; passengers from Wikidata, CC0): reading the codes the user types, and
+finding airports by code, city, name, region or country."""
 import csv
+import re
 import unicodedata
 from pathlib import Path
 
@@ -67,36 +68,40 @@ def _resolve_one(code, param):
     return upper
 
 
-def search(query: str, limit: int = 5) -> list[dict]:
-    """Airports best first: exact IATA, ICAO or former code, a multi-airport city, then city, name and country
-    matches, where airports with scheduled service and bigger ones go before closer text matches. A Spanish city
-    name (londres) or a city code (LON) reads as the city."""
+def search(query: str, limit: int = 5) -> tuple[list[dict], int]:
+    """The limit best airports and how many matched. Best first: exact IATA, ICAO or former code, a multi-airport
+    city, then by how the rest match: a word of the city, the country or the start of the name; then the region or a
+    word of the name; then part of a word. Within each, airports with scheduled service, then bigger and busier ones
+    go first. A Spanish city name (londres) or a city code (LON) reads as the city."""
     q = _plain(query)
     q = CITY_CODES.get(q.upper()) or SPANISH.get(q, q)
     if not q:
-        return []
-    scores = {}
+        return [], 0
+    top = {}
     if q.upper() in AIRPORTS:
-        scores[q.upper()] = 6
+        top[q.upper()] = 0
     if q.upper() in ICAO:
-        scores.setdefault(ICAO[q.upper()], 5)
+        top.setdefault(ICAO[q.upper()], 1)
     if q.upper() in ALIASES:
-        scores.setdefault(ALIASES[q.upper()], 5)
-    members = {code: rank for rank, code in enumerate(CITIES.get(q, []))}
-    for code in members:
-        scores.setdefault(code, 4)
-    for code, city, name, country in _INDEX:
-        if city == q:
-            scores.setdefault(code, 3)
-        elif city.startswith(q) or name.startswith(q):
-            scores.setdefault(code, 2)
-        elif q in city or q in name or q == country:
-            scores.setdefault(code, 1)
+        top.setdefault(ALIASES[q.upper()], 1)
+    for rank, code in enumerate(CITIES.get(q, [])):
+        top.setdefault(code, 2 + rank)
+    word = re.compile(rf"(?<![a-z0-9]){re.escape(q)}(?![a-z0-9])")
+    match = {}
+    for code, city, name, country, regions in _INDEX:
+        region = q in regions
+        if word.search(city) or q == country or (word.match(name) and not region):
+            match[code] = 0
+        elif region or word.search(name):
+            match[code] = 1
+        elif q in city or q in name:
+            match[code] = 2
     # Exact codes and every airport of the city first, in the order CITIES gives them
-    ranked = sorted(scores, key=lambda c: (-(scores[c] if scores[c] >= 4 else 0), members.get(c, 0),
-                                           -int(AIRPORTS[c]["scheduled"]), -int(AIRPORTS[c]["size"]), -scores[c], c))
+    ranked = sorted(top.keys() | match.keys(), key=lambda c: (
+        top.get(c, float("inf")), -int(AIRPORTS[c]["scheduled"]), match.get(c, 0), -int(AIRPORTS[c]["size"]),
+        -int(AIRPORTS[c]["passengers"] or 0), c))
     return [{"code": c, "name": AIRPORTS[c]["name"], "city": AIRPORTS[c]["city"], "country": AIRPORTS[c]["country"]}
-            for c in ranked[:limit]]
+            for c in ranked[:limit]], len(ranked)
 
 
 def _plain(text):
@@ -104,4 +109,5 @@ def _plain(text):
     return " ".join(text.lower().split())
 
 
-_INDEX = [(code, _plain(row["city"]), _plain(row["name"]), _plain(row["country"])) for code, row in AIRPORTS.items()]
+_INDEX = [(code, _plain(row["city"]), _plain(row["name"]), _plain(row["country"]),
+           {_plain(region) for region in row["regions"].split(";")} - {""}) for code, row in AIRPORTS.items()]
