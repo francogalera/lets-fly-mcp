@@ -56,7 +56,7 @@ class Cli(unittest.TestCase):
     def test_help_of_the_searches_describes_every_argument_with_an_example(self):
         arguments = {"search": ("ORIGIN", "DESTINATION", "DATE", "RETURN", "--limit", "--json"),
                      "dates": ("ORIGIN", "DESTINATION", "START", "END", "--stay", "--limit", "--details", "--json"),
-                     "airports": ("QUERY", "--json")}
+                     "airports": ("QUERY", "--limit", "--json")}
         for name, named in arguments.items():
             text = ask(name, "--help")[1]
             for argument in named:
@@ -102,6 +102,8 @@ class Cli(unittest.TestCase):
                            (["dates", "EZE", "MAD", "mar", "--stay", "abc"], "'abc' is not a stay"),
                            (["dates", "EZE", "MAD", "mar", "--details", "0"], "'0' is not a number of dates"),
                            (["dates", "EZE", "MAD", "mar", "--details", "11"], "'11' is not a number of dates from 1 to 10"),
+                           (["airports", "London", "--limit", "0"], "'0' is not a number of airports"),
+                           (["airports", "London", "--limit", "-3"], "'-3' is not a number of airports"),
                            (["dates", "EZE", "MAD", "mar", "2027-03-09"], "months take no END"),
                            (["dates", "EZE", "MAD", "2027-03-01"], "START needs an END"),
                            (["search", "EZE", "MAD", "2027-03-01", "--stay", "14"], "unrecognized arguments: --stay"),

@@ -149,8 +149,8 @@ def _parser():
         p.add_argument("origin", metavar="ORIGIN", help=code)
         p.add_argument("destination", metavar="DESTINATION", help="the same; 'flights airports' finds the codes")
 
-    def limit(p, default, what):
-        p.add_argument("--limit", type=int, default=default, metavar="N", help=what)
+    def limit(p, default, what, kind=int):
+        p.add_argument("--limit", type=kind, default=default, metavar="N", help=what)
 
     search = command("search", "Flights from airlines and agencies on a date you know; 'flights dates' finds the date.\n\n"
                      "Top picks are the cheapest flight and up to 2 that add something: a nonstop, a\n"
@@ -171,8 +171,11 @@ def _parser():
     limit(dates, 10, "how many dates to show, 10 by default")
     dates.add_argument("--details", type=_count, metavar="N", help="also show the flights of the N cheapest dates, 10 at most; "
                                                                    "with --json, in each one's search")
-    airports = command("airports", "Airports by code, city or name.", "london", "'new york'")
-    airports.add_argument("query", metavar="QUERY", help="a code, a city or a name; quote it if it has spaces")
+    airports = command("airports", "Airports by code, city, airport name, region or country, the busiest first.",
+                       "london", "'new york'", "florida")
+    airports.add_argument("query", metavar="QUERY", help="a code, a city, an airport name, a region or a country; quote "
+                                                         "it if it has spaces")
+    limit(airports, 5, "how many airports to show, 5 by default", _airports_count)
     meta = command("meta", "Development: the metasearch alone for one trip. It spends 1 search.", f"LHR JFK {out} {back}")
     route(meta, "one airport or city code: LHR, or LON")
     meta.add_argument("date", metavar="DATE", help="YYYY-MM-DD")
@@ -202,6 +205,12 @@ def _parser():
 def _count(text):
     if not text.isdigit() or not 1 <= int(text) <= 10:
         raise argparse.ArgumentTypeError(f"'{text}' is not a number of dates from 1 to 10")
+    return int(text)
+
+
+def _airports_count(text):
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"'{text}' is not a number of airports, 1 or more")
     return int(text)
 
 
