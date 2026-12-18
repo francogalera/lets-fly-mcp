@@ -5,10 +5,12 @@ terminal and the MCP, live replies against their output schema, the proxy, and n
 Usage: selftest.py PATH_TO_bin/flights [--no-filters]"""
 import datetime
 import http.client
+import ipaddress
 import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -240,11 +242,17 @@ def google_honors_filters():
         check("Google honors the filters", False, (err or out).strip()[-200:])
 
 
-def probe_network(pid):
+def session_network(pid):
+    """The session's internal network, where the core runs, or None."""
     nets = [name for name in subprocess.run(["docker", "network", "ls", "--format", "{{.Name}}", "--filter",
                                              f"label=flights.pid={pid}"], capture_output=True, text=True).stdout.split()
             if not name.endswith("-out")]
-    if not nets:
+    return nets[0] if nets else None
+
+
+def probe_network(pid):
+    net = session_network(pid)
+    if not net:
         return None
     code = r'''
 import socket
@@ -276,7 +284,7 @@ def udp53():
         return "no udp53"
 print(proxy("www.google.com:443"), proxy("example.com:443"), direct(), dns(), udp53())
 '''
-    r = subprocess.run(["docker", "run", "--rm", "--pull", "never", "--network", nets[0], "--cap-drop=ALL",
+    r = subprocess.run(["docker", "run", "--rm", "--pull", "never", "--network", net, "--cap-drop=ALL",
                         "--security-opt=no-new-privileges", "--entrypoint", "/usr/local/bin/python3", IMAGE,
                         "-I", "-c", code], capture_output=True, text=True, timeout=60)
     return r.stdout.strip() or r.stderr.strip()[-200:]
@@ -290,20 +298,51 @@ def probe_outside(pid):
         return None
     networks = json.loads(subprocess.run(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", ids[0]],
                                          capture_output=True, text=True).stdout or "{}")
-    ips = [n["IPAddress"] for n in networks.values() if n.get("IPAddress")]
+    return reaches([(n["IPAddress"], 3128) for n in networks.values() if n.get("IPAddress")])
+
+
+def probe_host(pid):
+    """Listeners on the host on all interfaces, tried from the session network at each subnet's first address: where the
+    host sits when the network has an address on it."""
+    net = session_network(pid)
+    if not net:
+        return None
+    config = subprocess.run(["docker", "network", "inspect", "-f", "{{json .IPAM.Config}}", net],
+                            capture_output=True, text=True).stdout
+    listeners, targets = [], []
+    try:
+        for subnet in (ipaddress.ip_network(c["Subnet"]) for c in json.loads(config or "[]")):
+            six = subnet.version == 6
+            listener = socket.socket(socket.AF_INET6 if six else socket.AF_INET)
+            listeners.append(listener)
+            listener.bind(("::" if six else "0.0.0.0", 0))
+            listener.listen()
+            targets.append((str(subnet[1]), listener.getsockname()[1]))
+        return reaches(targets, net) if targets else None
+    finally:
+        for listener in listeners:
+            listener.close()
+
+
+def reaches(targets, network=None):
+    """Whether a container on the network, the default bridge without one, connects to each (address, port)."""
     code = f'''
 import socket
-for ip in {ips!r}:
+for ip, port in {targets!r}:
     try:
-        socket.create_connection((ip, 3128), timeout=3).close()
+        socket.create_connection((ip, port), timeout=3).close()
         print(ip, "connects")
     except OSError:
         print(ip, "unreachable")
 '''
-    r = subprocess.run(["docker", "run", "--rm", "--pull", "never", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                       "--entrypoint", "/usr/local/bin/python3", IMAGE, "-I", "-c", code],
-                       capture_output=True, text=True, timeout=60)
+    r = subprocess.run(["docker", "run", "--rm", "--pull", "never", *(["--network", network] if network else []),
+                        "--cap-drop=ALL", "--security-opt=no-new-privileges", "--entrypoint", "/usr/local/bin/python3",
+                        IMAGE, "-I", "-c", code], capture_output=True, text=True, timeout=60)
     return r.stdout.split() if r.returncode == 0 else None
+
+
+def unreachable(found):
+    return bool(found) and found[1::2] == ["unreachable"] * (len(found) // 2)
 
 
 def isolation(whose, pid):
@@ -311,8 +350,11 @@ def isolation(whose, pid):
     check(f"{whose} network: google passes, example.com 403, no direct connection, no DNS, no UDP 53",
           verdict == "200 403 no network no dns no udp53", verdict or "could not find the session network")
     reach = probe_outside(pid)
-    check(f"{whose} network: containers outside the session cannot reach the proxy",
-          bool(reach) and reach[1::2] == ["unreachable"] * (len(reach) // 2), " ".join(reach or ["no proxy found"]))
+    check(f"{whose} network: containers outside the session cannot reach the proxy", unreachable(reach),
+          " ".join(reach or ["no proxy found"]))
+    host = probe_host(pid)
+    check(f"{whose} network: a host listener on all interfaces is out of reach", unreachable(host),
+          " ".join(host or ["could not probe the host"]))
     probe_mounts(whose, pid)
 
 

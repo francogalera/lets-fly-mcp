@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Sets up the version that current points at: the subagent and its skill for Claude Code, then the MCP clients found
 on this machine: Claude Desktop, Codex, and a plugin in the personal marketplace that ChatGPT Desktop installs. Then
-runs the link server as a service of the user. With remove, takes all of that out, and exits with 1 if a client still
-has something. Run by release.py; safe to run again. Python 3.9, as macOS ships it.
+runs the link server as a service of the user, and warns if Docker gives a session's network an address on the host.
+With remove, takes all of that out, and exits with 1 if a client still has something. Run by release.py; safe to run
+again. Python 3.9, as macOS ships it.
 Usage: install_clients.py CURRENT [remove]"""
 import contextlib
 import copy
@@ -270,6 +271,8 @@ def main():
         except (OSError, ValueError) as e:
             # A client set up before follows current anyway. One set up by an older install keeps a clone's path
             print(f"{setup.__name__}: skipped: {e}; {KEEPS}")
+    # Here, not in release.py: an update runs the release.py of the version it leaves, and this file is the new one's
+    subprocess.run([FLIGHTS, "_isolation"], stdin=subprocess.DEVNULL)
 
 
 def remove():

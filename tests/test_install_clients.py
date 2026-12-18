@@ -164,6 +164,10 @@ class InstallClientsTest(unittest.TestCase):
             self.clients.main()
         return out.getvalue()
 
+    def test_the_setup_ends_with_the_isolation_check_of_its_own_launcher(self):
+        self.main()
+        self.assertEqual(self.calls[-1], [os.path.join(self.current, "bin", "flights"), "_isolation"])
+
     def test_clients_keep_current_and_not_the_version_it_points_at(self):
         self.main()
         with open(self.path(".codex", "plugins", "flights", "mcp.json"), encoding="utf-8") as f:

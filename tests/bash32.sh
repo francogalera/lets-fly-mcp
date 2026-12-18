@@ -33,6 +33,10 @@ case "$*" in
   "ps -q --filter name="*) [ -e /tmp/core-gone ] || echo core ;;
   "ps --filter label=flights.home="*) cat /tmp/shared 2>/dev/null || true ;;
   "logs dead") printf "%s\\n" "2026-11-10T12:00:00Z ALLOW www.google.com:443 s" "LISTEN 3128" "BUDGET spend 1.2.3.4" ;;
+  "network create "*gateway_mode*) [ "$(cat /tmp/old-engine 2>/dev/null)" != rejects ] || exit 1 ;;
+  "network inspect -f "*IPAM*)
+    if [ -e /tmp/old-engine ]; then echo "[{\"Subnet\":\"172.20.0.0/16\",\"Gateway\":\"172.20.0.1\"}]"
+    else echo "[{\"Subnet\":\"172.20.0.0/16\"}]"; fi ;;
 esac'
 # cli.py answers 10, which lets the command run, unless /tmp/cli-exits says otherwise
 stub python3 'echo "$*" >> /tmp/python3.log
@@ -85,6 +89,31 @@ logged "^-I /tmp/r/bin/budget.py split flights-[0-9-]* /tmp/.local/state/flights
   fail "no split: $(cat /tmp/python3.log)"
 [ "$(cat /tmp/state/flights/egress.log)" = "2026-11-10T12:00:00Z ALLOW www.google.com:443 s" ] ||
   fail "sweep kept in the egress log: $(cat /tmp/state/flights/egress.log)"
+# Its network has no address on the host. An Engine before 28 rejects that or ignores it: the session opens, and says so
+isolated=" -o com.docker.network.bridge.gateway_mode_ipv4=isolated -o com.docker.network.bridge.gateway_mode_ipv6=isolated"
+grep -q "^network create --internal --label flights.pid=[0-9]* --label flights.home=/tmp/r$isolated flights-[0-9-]*\$" \
+  /tmp/docker.log && ! grep -q 'Docker Engine 28' /tmp/err || fail "network: $(cat /tmp/docker.log /tmp/err)"
+for engine in rejects ignores; do
+  echo "$engine" > /tmp/old-engine
+  : > /tmp/docker.log
+  flights airports london > /dev/null 2> /tmp/err && grep -q 'Docker Engine 28' /tmp/err &&
+    grep -q "^run .* letsfly.shared 900\$" /tmp/docker.log || fail "an Engine that $engine the mode: $(cat /tmp/err)"
+  [ "$engine" = ignores ] ||
+    grep -q "^network create --internal --label flights.pid=[0-9]* --label flights.home=/tmp/r flights-[0-9-]*\$" \
+      /tmp/docker.log || fail "no network without the mode: $(cat /tmp/docker.log)"
+done
+# At install, the same check on a network of its own, removed after: quiet here, the warning on an old Engine
+for engine in ignores ""; do
+  [ -n "$engine" ] || rm /tmp/old-engine
+  : > /tmp/docker.log
+  flights _isolation > /dev/null 2> /tmp/err || fail "flights _isolation exited $?: $(cat /tmp/err)"
+  grep -q "^network create --internal --label flights.pid=[0-9]*$isolated flights-[0-9-]*\$" /tmp/docker.log &&
+    grep -q "^network rm flights-[0-9]*-[0-9]*\$" /tmp/docker.log && ! grep -q "^run " /tmp/docker.log ||
+    fail "flights _isolation ran: $(cat /tmp/docker.log)"
+  if [ -n "$engine" ]; then grep -q 'Docker Engine 28' /tmp/err; else [ ! -s /tmp/err ]; fi ||
+    fail "flights _isolation on an Engine that ${engine:-keeps} the mode said: $(cat /tmp/err)"
+done
+! grep -q "cli.py _isolation" /tmp/python3.log || fail "cli.py asked about _isolation"
 # A script learns from the launcher what the core exited with
 rc=0
 echo 2 > /tmp/core-exits
