@@ -84,7 +84,7 @@ Commands:
     flights build                                  rebuild both images after changing the code, or after an uninstall
     flights test                                   offline tests inside the image, the launcher on bash 3.2, the shared container, --from with git
     flights selftest [--no-filters]                live check: searches, filters, MCP and its schemas, network blocking, cleanup; spends about 10 metasearch searches, 7 without the filters
-    flights audit [filters]                        live data checks against Google: pair prices, dates, a burst, the filters
+    flights audit [filters]                        live data checks against Google: pair prices, dates, a burst, the filters, the complete list
     flights image                                  tag of the core image, which follows its code
     flights images                                 tags of both images
 

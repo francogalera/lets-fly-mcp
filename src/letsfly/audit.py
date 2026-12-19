@@ -1,4 +1,5 @@
-"""Live data checks against Google through the proxy: pair prices, date sweeps, a burst of requests and the filters."""
+"""Live data checks against Google through the proxy: pair prices, date sweeps, a burst of requests, the filters and
+the complete list."""
 import html
 import re
 import sys
@@ -116,8 +117,19 @@ def _honored(name, query, inside):
         check(name, plain and not outside and (rows or outside_plain == len(plain)), detail)
 
 
-def _rows(query, outbound=None):
-    return search._decode_all(page.fetch_ds1(tfs.search_page(query, query.dates, outbound, complete=True)))
+def complete_list_reaches_google():
+    """Google sends more rows for tfu. A flag it stopped honoring would leave its first batch with no error, so
+    searches would quietly lose the flights the filters pick from; JFK-LAX has far more flights than that batch."""
+    query = Search(["JFK"], ["LAX"], [day(45)])
+    try:
+        whole, first = _rows(query), _rows(query, complete=False)
+    except client.SearchError as e:
+        return check("complete list", False, f"{type(e).__name__}: {e}")
+    check("complete list", len(whole) > len(first), f"{len(whole)} rows with tfu, {len(first)} without")
+
+
+def _rows(query, outbound=None, complete=True):
+    return search._decode_all(page.fetch_ds1(tfs.search_page(query, query.dates, outbound, complete=complete)))
 
 
 def _without_filters(query):
@@ -134,7 +146,8 @@ def _clock(hour, minute, half):
 
 def main(only=None):
     print(f"flights audit, {date.today()}")
-    for step in (filters_reach_google,) if only == "filters" else (pair_prices, dates_match_search, burst, filters_reach_google):
+    every = (pair_prices, dates_match_search, burst, filters_reach_google, complete_list_reaches_google)
+    for step in (filters_reach_google,) if only == "filters" else every:
         step()
     print("All good." if not failures else f"{len(failures)} checks failed.")
     sys.exit(1 if failures else 0)

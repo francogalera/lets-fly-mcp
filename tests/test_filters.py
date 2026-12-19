@@ -674,5 +674,34 @@ class FiltersReachGoogle(Pages):
         self.assertNotIn("inconclusive", output)
 
 
+class CompleteListReachesGoogle(Pages):
+    """Google sends more rows for tfu, read before search._keep: a flag it stopped honoring leaves the first batch with no
+    error, so only this check tells."""
+
+    def run_check(self, fetch):
+        client.fetch = fetch
+        audit.failures.clear()
+        self.addCleanup(audit.failures.clear)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            audit.complete_list_reaches_google()
+        return list(audit.failures), output.getvalue()
+
+    def test_it_passes_when_google_sends_more_rows_for_the_complete_list(self):
+        failed, output = self.run_check(lambda url: page([MORNING, EVENING, PARTNER] if "&tfu=" in url else [MORNING]))
+        self.assertEqual(failed, [])
+        self.assertIn("3 rows with tfu, 1 without", output)
+
+    def test_it_fails_when_google_sends_the_same_rows_either_way(self):
+        self.assertEqual(self.run_check(lambda url: page([MORNING, EVENING]))[0], ["complete list"])
+
+    def test_a_refused_page_fails_the_check_and_not_the_audit(self):
+        def refused(url):
+            raise client.SearchRefused("refused")
+        failed, output = self.run_check(refused)
+        self.assertEqual(failed, ["complete list"])
+        self.assertIn("SearchRefused: refused", output)
+
+
 if __name__ == "__main__":
     unittest.main()
