@@ -29,7 +29,7 @@ GROUPS = (
         ("build", "rebuild both images after changing src/ or docker/"),
         ("test [ARGS]", "offline tests in the image, the launcher on bash 3.2, --from with git"),
         ("selftest [--no-filters]", "live check: searches, filters, MCP, network blocking, cleanup"),
-        ("audit [filters]", "live data checks: pair prices, dates, a burst, the filters"),
+        ("audit [filters]", "live data checks: pair prices, dates, a burst, the filters, the complete list"),
         ("meta ORIGIN DESTINATION DATE [RETURN]", "the metasearch alone for one trip (spends 1 search)"),
         ("image", "tag of the core image"),
         ("images", "tags of both images"))))
@@ -159,7 +159,7 @@ def _parser():
     route(search)
     search.add_argument("date", metavar="DATE", help="YYYY-MM-DD")
     search.add_argument("return_date", nargs="?", metavar="RETURN", help="YYYY-MM-DD, for a round trip")
-    limit(search, None, "also show the N cheapest of the other flights; with --json, the lines in others, 3 by default")
+    limit(search, None, "also show the N cheapest of the other flights; with --json, the flights in the reply, 5 by default")
     dates = command("dates", "The cheapest dates to fly, in whole months or a range; 'flights search' shows the flights of one.",
                     "LHR JFK mar", "LHR JFK mar-apr --stay 14-21 --details 2", f"LHR JFK {out} {end}")
     route(dates)
@@ -183,7 +183,7 @@ def _parser():
     limit(meta, 5, "how many flights to show, 5 by default")
     for p in (search, dates, airports, meta):
         p.add_argument("--json", action="store_true", help="the reply exactly as the agent gets it")
-    audit = command("audit", "Live checks of the data against Google: pair prices, dates, a burst, the filters.")
+    audit = command("audit", "Live checks of the data against Google: pair prices, dates, a burst, the filters, the complete list.")
     audit.add_argument("only", nargs="?", choices=["filters"], metavar="filters", help="only whether Google honors the filters")
     command("selftest", "Live check of the image: searches, filters, MCP, network blocking, cleanup.").add_argument(
         "--no-filters", action="store_true", help="without the checks that Google honors the filters")

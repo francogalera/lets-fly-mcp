@@ -476,13 +476,13 @@ class Lines(Base):
             "13.7 h, layovers JFK 105 min, operated AA4357 by Republic Airways as American Eagle"])
         self.assertTrue(all(line.split(" | ")[-1].startswith("http") for line in out["others"]))
 
-    def test_times_are_lines_up_to_5_with_their_total(self):
+    def test_times_are_lines_up_to_2_with_their_total(self):
         same = [row([leg(f"AA{n}", "EZE", "BOS", f"2026-12-10 0{n}:00", f"2026-12-10 1{n}:00", "American")], 700, 600)
                 for n in range(7)]
         client.fetch = lambda url: page(same)
         self.serve(fake.Session(fake.EMPTY))
         option, = tools.search_flights("EZE", "BOS", "2026-12-10")["flights"]
-        self.assertEqual((len(option["times"]), option["times_total"]), (5, 6))
+        self.assertEqual((len(option["times"]), option["times_total"]), (2, 6))
         self.assertTrue(option["times"][0].startswith("2026-12-10 01:00 > 2026-12-10 11:00 AA1 10.0 h | http"))
 
     def test_a_time_says_its_own_hours_and_layover_lengths(self):
@@ -496,17 +496,61 @@ class Lines(Base):
         self.assertEqual(option["times"][0].split(" | ")[0],
                          "2026-12-10 06:00 > 2026-12-10 20:00 AA20 AA21 15.0 h, layovers MIA 240 min")
 
-    def test_limit_cuts_the_lines_and_not_the_options(self):
-        client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED])
-        self.serve(fake.Session(fake.EMPTY))
-        out = tools.search_flights("EZE", "BOS", "2026-12-10", limit=0)
-        self.assertEqual((len(out["flights"]), out["others"], out["others_total"]), (2, [], 1))
-
     def test_by_airline_leaves_out_the_avoided_airlines(self):
         client.fetch = lambda url: page([])
         self.serve(fake.Session(fake.ROUND_TRIP))
         out = tools.search_flights("EZE", "MAD", "2027-04-14", "2027-04-28", avoid_airlines=["UX"])
         self.assertEqual([a["airline"] for a in out["by_airline"]], ["Iberia"])
+
+
+class LimitIsTheTotal(Joined):
+    """limit counts the flights of a reply: the options, then the cheapest of every other itinerary as lines, then the
+    codeshares. An option's other times come apart, up to 2."""
+
+    def setUp(self):
+        super().setUp()
+        self.serve(fake.Session(fake.EMPTY))
+
+    def via_cor(self, n, price, carry_on=None):
+        return row([leg(f"JA{n}", "AEP", "COR", f"{DAY} 0{n}:00", f"{DAY} 0{n}:50", "JetSMART"),
+                    leg(f"JA{n + 50}", "COR", "MDZ", f"{DAY} 1{n}:00", f"{DAY} 1{n}:50", "JetSMART")], price, 650,
+                   carry_on=carry_on)
+
+    def prices(self, out):
+        return [r["price"] for r in out["flights"]], [float(line.split(" | ")[0]) for line in out["others"]]
+
+    def test_the_default_reply_holds_5_flights_and_its_lines_are_the_cheapest_of_all(self):
+        self.google([self.via_cor(n + 1, price) for n, price in enumerate([760, 700, 790, 720, 750, 710, 780, 730])])
+        out = self.search()
+        self.assertEqual(self.prices(out), ([700], [710, 720, 730, 750]))
+        self.assertEqual(out["others_total"], 7)
+
+    def test_the_options_come_before_the_lines_and_the_cheapest_first(self):
+        nonstop = row([leg("JA9", "AEP", "MDZ", f"{DAY} 20:00", f"{DAY} 21:50", "JetSMART")], 600, 110)
+        self.google([self.via_cor(1, 500), self.via_cor(2, 520, carry_on=1), self.via_cor(3, 530), self.via_cor(4, 540),
+                     nonstop])
+        self.assertEqual(self.prices(self.search()), ([500, 520, 600], [530, 540]))
+        self.assertEqual(self.prices(self.search(limit=2)), ([500, 600], []))
+        out = self.search(limit=1)
+        self.assertEqual((self.prices(out), out["others_total"]), (([500], []), 4))
+
+    def test_other_times_come_apart_up_to_2(self):
+        self.google([self.via_cor(n, 500) for n in range(1, 5)] + [self.via_cor(5, 510)])
+        out = self.search(limit=1)
+        option, = out["flights"]
+        self.assertEqual((len(option["times"]), option["times_total"], out["others"], out["others_total"]),
+                         (2, 3, [], 1))
+
+    def test_a_multi_city_trip_counts_its_flights_the_same(self):
+        def trip(n, price):
+            legs = [("AEP", "MDZ", DAY), ("MDZ", "SCL", "2027-03-09"), ("SCL", "AEP", "2027-03-14")]
+            return fake.itinerary([fake.segment([fake.flight(f"JA{n}{i}", o, d, f"{day} 10:00", f"{day} 12:00")], 120)
+                                   for i, (o, d, day) in enumerate(legs)], [("Agency M", price)])
+        self.serve(fake.Session(fake.body([trip(n, 300 + 10 * n) for n in range(4)])))
+        client.fetch = lambda url: self.fail("Google prices no multi-city trip as one")
+        out = self.search(next_legs=[{"origin": "MDZ", "destination": "SCL", "date": "2027-03-09"},
+                                     {"origin": "SCL", "destination": "AEP", "date": "2027-03-14"}], limit=2)
+        self.assertEqual((self.prices(out), out["others_total"]), (([300], [310]), 3))
 
 
 class Options(unittest.TestCase):

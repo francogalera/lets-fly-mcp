@@ -6,7 +6,7 @@ import shutil
 import sys
 from datetime import date, datetime, timedelta
 
-from letsfly import audit, cli, errors, models, progress, shared, tools
+from letsfly import audit, cli, errors, fares, models, progress, shared, tools
 
 # bin/flights passes both, since the core sees no terminal: whether it is one for bold and grey, and its columns, 0 for none
 STYLED = os.environ.get("FLIGHTS_STYLE") == "1"
@@ -31,9 +31,13 @@ def main():
 def _run(command, args, as_json):
     show = 0
     if command == "search":
-        # One more row than shown gives the price the line about the rest quotes
         show = args["limit"] or 0
-        args["limit"] = 3 if as_json and args["limit"] is None else max(show, 1)
+        if not as_json:
+            args["limit"] = _lines(show)
+        elif args["limit"] is None:
+            del args["limit"]
+        else:
+            args["limit"] = max(args["limit"], 1)
     if command == "dates":
         args["trip_days"], args["max_trip_days"] = args.pop("stay") or (None, None)
         args["start_date"], args["end_date"] = _months(args["start_date"]) or (args["start_date"], args["end_date"])
@@ -50,13 +54,20 @@ def _run(command, args, as_json):
     return errors.exit_code(out)
 
 
+def _lines(show):
+    """The limit that gives the options and show lines of others: one line more than shown gives the price the line
+    about the rest quotes."""
+    return fares.OPTIONS + max(show, 1)
+
+
 def _detailed(args, count, as_json):
     """The sweep, then a search of each of its count cheapest dates, one after another."""
     route = args["origin"], args["destination"]
     sweep = tools.cheapest_dates(**args)
     dates = sweep.get("dates", [])
     rows = dates[:count]
-    replies = [tools.search_flights(*route, row["date"], row.get("return"), limit=3 if as_json else 1) for row in rows]
+    replies = [tools.search_flights(*route, row["date"], row.get("return"), **({} if as_json else {"limit": _lines(0)}))
+               for row in rows]
     progress.done()
     codes = [errors.exit_code(reply) for reply in replies]
     # One date that answered is an answer, as a search is with one source down

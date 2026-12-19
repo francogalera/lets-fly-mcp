@@ -3,6 +3,7 @@ import contextlib
 import io
 import threading
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 from fake_pages import directions, leg, page, reference, rejected, row
 from letsfly import audit, client, decode, models, tfs, tools
@@ -53,6 +54,49 @@ class FiltersInTheUrl(unittest.TestCase):
     def test_a_booking_link_carries_no_filter(self):
         direction = directions(tfs.booking_link([decode.itinerary(REGIONAL)], 1, 1, "USD"))[0]
         self.assertFalse({6, 8, 9} & direction.keys())
+
+
+class CompleteList(Pages):
+    """Every page search_flights asks Google for carries tfu, which makes Google send its whole list of flights; the
+    date sweep's pages do not. The number of pages stays as it was."""
+
+    def asked(self, rows, returns=None):
+        urls, lock = [], threading.Lock()
+
+        def fetch(url):
+            with lock:
+                urls.append(url)
+            return page(returns if returns is not None and 4 in directions(url)[0] else rows)
+        client.fetch = fetch
+        return urls
+
+    def complete(self, urls):
+        return [parse_qs(urlsplit(url).query).get("tfu") == ["EgQIABABIgA"] for url in urls]
+
+    def test_a_one_way_asks_one_page_for_the_complete_list(self):
+        urls = self.asked([REGIONAL])
+        tools.search_flights("EZE", "BOS", OUT)
+        self.assertEqual(self.complete(urls), [True])
+
+    def test_airlines_add_the_unfiltered_page_and_both_ask_for_the_complete_list(self):
+        urls = self.asked([MORNING, PARTNER])
+        tools.search_flights("JFK", "LAX", OUT, airlines=["AA"])
+        self.assertEqual(self.complete(urls), [True, True])
+
+    def test_a_round_trip_asks_its_return_pages_for_the_complete_list(self):
+        urls = self.asked([jfk_lax(f"AA{n}", f"0{n}:00", 1000 + n) for n in range(1, 7)], [BACK_MORNING])
+        tools.search_flights("JFK", "LAX", OUT, RETURN)
+        self.assertEqual(self.complete(urls), [True] * 6)
+
+    def test_a_round_trip_without_flights_tells_why_on_complete_pages(self):
+        urls = self.asked([])
+        self.assertEqual(tools.search_flights("EZE", "BOS", OUT, RETURN)["error"]["type"], "no_flights")
+        self.assertEqual(self.complete(urls), [True] * 3)
+
+    def test_the_date_sweep_keeps_the_short_list(self):
+        urls = self.asked([REGIONAL])
+        tools.google_dates("EZE", "BOS", OUT, OUT)
+        self.assertEqual(self.complete(urls), [False])
 
 
 class CurrencyParam(Pages):
@@ -277,6 +321,38 @@ class LostByTheFilter(Pages):
         self.assertEqual(tools.google_flights("JFK", "LAX", OUT, airlines=["AA"])["count"], 1)
 
 
+def via_ord(n, price):
+    """JFK to LAX through Chicago, one stop, its flights numbered from n."""
+    return row([leg(f"AA{n}", "JFK", "ORD", "2026-12-10 06:00", "2026-12-10 08:00", "American"),
+                leg(f"AA{n + 1}", "ORD", "LAX", "2026-12-10 10:00", "2026-12-10 13:00", "American")], price, 600)
+
+
+class DistinctOutbounds(Pages):
+    """A round trip asks for the returns of 5 outbounds; one fare at other times counts once, and the cheapest nonstop
+    keeps a place among them."""
+
+    def expanded(self, outbounds, **filters):
+        client.fetch = lambda url: page([BACK_MORNING] if 4 in directions(url)[0] else outbounds)
+        out = tools.google_flights("JFK", "LAX", OUT, RETURN, limit=20, **filters)
+        return sorted({r["out"]["flights"] for r in out["flights"] + out.get("codeshares", [])})
+
+    def test_one_fare_at_other_times_takes_one_of_the_distinct_outbounds(self):
+        same = [jfk_lax(f"AA{n}", f"0{n}:00", 300) for n in range(1, 5)]
+        others = [jfk_lax("DL5", "10:00", 310), jfk_lax("UA6", "11:00", 320), jfk_lax("B67", "12:00", 330),
+                  jfk_lax("AS8", "13:00", 340)]
+        self.assertEqual(self.expanded(same + others), ["AA1", "AS8", "B67", "DL5", "UA6"])
+
+    def test_distinct_outbounds_keep_a_place_for_the_cheapest_nonstop(self):
+        stops = [via_ord(10 * n, 200 + n) for n in range(1, 7)]
+        self.assertEqual(self.expanded(stops + [jfk_lax("DL9", "09:00", 400)]),
+                         ["AA10 AA11", "AA20 AA21", "AA30 AA31", "AA40 AA41", "DL9"])
+
+    def test_distinct_outbounds_keep_no_place_for_a_codeshare_nonstop_over_one_the_airlines_sell(self):
+        stops = [via_ord(10 * n, 200 + n) for n in range(1, 6)]
+        self.assertEqual(self.expanded(stops + [jfk_lax("BA3", "09:00", 300, sold_as=("AA6936",))], airlines=["AA"]),
+                         ["AA10 AA11", "AA20 AA21", "AA30 AA31", "AA40 AA41", "AA50 AA51"])
+
+
 class UnknownAirlineCode(Pages):
     def test_the_error_names_airlines_when_google_refuses_only_the_filtered_page(self):
         client.fetch = lambda url: rejected() if filtered(url) else page([REGIONAL])
@@ -405,6 +481,12 @@ class CodesharesInResult(Pages):
         self.assertEqual(len([leg for leg in pinned if b"AA" in leg and b"103" in leg]), 1)
         self.assertEqual(len(out["codeshares"]), 3)
 
+    def test_codeshares_get_no_row_when_the_lines_fill_the_limit_but_say_how_many(self):
+        own = [american(f"AA{n}", 1000 + n, f"2026-12-10 1{n}:00") for n in range(6)]
+        client.fetch = lambda url: page(own + [british("BA1", 900)])
+        out = tools.search_flights("LHR", "JFK", OUT, airlines=["AA"])
+        self.assertEqual((len(out["flights"]) + len(out["others"]), out["codeshares"], out["codeshares_total"]), (5, [], 1))
+
     def test_codeshares_stop_at_3_and_say_how_many_there_were(self):
         partners = [british(f"BA{n}", 900 + n, departs=f"2026-12-10 0{n}:00") for n in range(5, 0, -1)]
         client.fetch = lambda url: page(partners)
@@ -427,13 +509,13 @@ class CodesharesInResult(Pages):
         self.assertEqual([r["price"] for r in out["codeshares"]], [700, 1500, 710])
         self.assertEqual(out["codeshares_total"], 4)
 
-    def test_limit_counts_the_other_lines_and_every_row_links(self):
+    def test_limit_counts_options_lines_and_then_codeshares_and_every_row_links(self):
         own = [american(f"AA{n}", 1000 + n, f"2026-12-10 1{n}:00") for n in range(3)]
         partners = [british(f"BA{n}", 900 + n, departs=f"2026-12-10 0{n}:00") for n in range(4)]
         client.fetch = lambda url: page(own + partners)
-        out = tools.search_flights("LHR", "JFK", OUT, airlines=["AA"], limit=1)
-        self.assertEqual((len(out["flights"]), len(out["others"]), out["others_total"], len(out["codeshares"])),
-                         (1, 1, 2, 3))
+        out = tools.search_flights("LHR", "JFK", OUT, airlines=["AA"], limit=4)
+        self.assertEqual((len(out["flights"]), len(out["others"]), out["others_total"], len(out["codeshares"]),
+                          out["codeshares_total"]), (1, 2, 2, 1, 4))
         self.assertTrue(all(r.get("link") for r in out["flights"] + out["codeshares"]))
         self.assertTrue(out["others"][0].split(" | ")[-1].startswith("http"))
 
@@ -545,6 +627,11 @@ class FiltersReachGoogle(Pages):
         self.assertIn("2 of 3 rows outside without it, 0 of 1 with it", output)
         self.assertNotIn("inconclusive", output)
 
+    def test_it_checks_the_complete_page_search_flights_sends(self):
+        urls = []
+        self.run_check(lambda url: urls.append(url) or honoring(url))
+        self.assertEqual({parse_qs(urlsplit(url).query).get("tfu", [None])[0] for url in urls}, {"EgQIABABIgA"})
+
     def test_it_fails_on_every_filter_when_google_ignores_the_fields(self):
         failed, _ = self.run_check(lambda url: honoring(url, ()))
         self.assertEqual(failed, ["departure_window", "airlines", "return_window"])
@@ -585,6 +672,35 @@ class FiltersReachGoogle(Pages):
         failed, output = self.run_check(lambda url: "<html></html>")
         self.assertEqual(failed, ["departure_window", "airlines", "return_window"])
         self.assertNotIn("inconclusive", output)
+
+
+class CompleteListReachesGoogle(Pages):
+    """Google sends more rows for tfu, read before search._keep: a flag it stopped honoring leaves the first batch with no
+    error, so only this check tells."""
+
+    def run_check(self, fetch):
+        client.fetch = fetch
+        audit.failures.clear()
+        self.addCleanup(audit.failures.clear)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            audit.complete_list_reaches_google()
+        return list(audit.failures), output.getvalue()
+
+    def test_it_passes_when_google_sends_more_rows_for_the_complete_list(self):
+        failed, output = self.run_check(lambda url: page([MORNING, EVENING, PARTNER] if "&tfu=" in url else [MORNING]))
+        self.assertEqual(failed, [])
+        self.assertIn("3 rows with tfu, 1 without", output)
+
+    def test_it_fails_when_google_sends_the_same_rows_either_way(self):
+        self.assertEqual(self.run_check(lambda url: page([MORNING, EVENING]))[0], ["complete list"])
+
+    def test_a_refused_page_fails_the_check_and_not_the_audit(self):
+        def refused(url):
+            raise client.SearchRefused("refused")
+        failed, output = self.run_check(refused)
+        self.assertEqual(failed, ["complete list"])
+        self.assertIn("SearchRefused: refused", output)
 
 
 if __name__ == "__main__":

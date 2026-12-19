@@ -5,7 +5,7 @@ import io
 import threading
 import unittest
 
-from fake_pages import days, directions, page, rejected
+from fake_pages import days, directions, leg, page, rejected, row
 from letsfly import audit, client, tools
 from test_decode import BACK, GLUED, NIGHT, REGIONAL
 from test_filters import OUT, RETURN, Pages, filtered, round_trip
@@ -312,7 +312,23 @@ class Audit(Pages):
     def test_a_search_without_flights_is_a_disagreement_and_not_a_crash(self):
         client.fetch = lambda url: page([]) if 4 in directions(url)[0] else page([NIGHT])
         self.assertEqual(self.run_check(audit.dates_match_search),
-                         ["cheapest_dates equals the cheapest search_flights row"])
+                         ["the cheapest search_flights row costs no more than cheapest_dates"])
+
+    def sweep_and_search(self, searched):
+        """One sweep route, whose pages have a USD 600 flight; the search's pages, which carry tfu, have searched."""
+        self.addCleanup(setattr, audit, "SWEEPS", audit.SWEEPS)
+        audit.SWEEPS = [("EZE", "MIA", None)]
+        swept = row([leg("AA2", "EZE", "MIA", "2026-12-31 09:00", "2026-12-31 17:00", "American")], 600, 480)
+        client.fetch = lambda url: page(searched if "&tfu=" in url else [swept])
+
+    def test_a_cheaper_search_agrees_with_the_sweep(self):
+        self.sweep_and_search([row([leg("AA1", "EZE", "MIA", "2026-12-31 08:00", "2026-12-31 16:00", "American")], 500, 480)])
+        self.assertEqual(self.run_check(audit.dates_match_search), [])
+
+    def test_a_search_dearer_than_the_sweep_is_a_disagreement(self):
+        self.sweep_and_search([row([leg("AA3", "EZE", "MIA", "2026-12-31 10:00", "2026-12-31 18:00", "American")], 700, 480)])
+        self.assertEqual(self.run_check(audit.dates_match_search),
+                         ["the cheapest search_flights row costs no more than cheapest_dates"])
 
     def test_a_search_without_flights_is_not_a_burst_error(self):
         client.fetch = lambda url: page([])

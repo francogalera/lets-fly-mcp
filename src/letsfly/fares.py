@@ -134,7 +134,8 @@ def options(fares, most=OPTIONS):
     """Up to most options as (fare, what it adds, its other times), cheapest first, each after the first adding a
     nonstop direction, a single ticket, a bag or another outbound airport the ones before lack; and every other fare,
     by price. Fares that differ only in their times travel with the first of them. The cheapest fare with a nonstop
-    direction always gets a place: travellers weigh a nonstop above the other things an option can add."""
+    direction always gets a place after the first: travellers weigh a nonstop above the other things an option can
+    add."""
     groups = {}
     for fare in sorted(fares, key=lambda f: (f.price is None, f.price or 0)):
         groups.setdefault(_variant(fare), []).append(fare)
@@ -142,7 +143,7 @@ def options(fares, most=OPTIONS):
     nonstop_ahead = any(_nonstop(first) for first, *_ in groups.values())
     for first, *times in groups.values():
         adds = _adds(first, [option for option, _, _ in picked])
-        room = most - len(picked) - (nonstop_ahead and not _nonstop(first))
+        room = most - len(picked) - (nonstop_ahead and not _nonstop(first) and bool(picked))
         if room > 0 and (not picked or adds):
             picked.append((first, adds if picked else [], times))
             nonstop_ahead = nonstop_ahead and not _nonstop(first)
@@ -165,9 +166,7 @@ def _variant(fare):
     seller = (offer.sellers[0][0], offer.bag_fee, offer.changes, offer.refunds) if offer else None
     other = bool(fare.trip is not None and priced(fare.trip).price_other_seller)
     return (fare.price, fare.estimated, fare.carry_on, fare.checked, seller, other,
-            any(d.self_transfer for d in fare.directions), _ends(fare),
-            tuple(tuple(x.airport for x in d.layovers) for d in fare.directions),
-            tuple(tuple(leg.airline for leg in d.legs) for d in fare.directions))
+            tuple(search.shape(d) for d in fare.directions))
 
 
 def _adds(fare, shown):

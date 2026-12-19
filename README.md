@@ -39,7 +39,7 @@ Add `--json` to any search to get what the agent gets. In scripts, the exit code
 
 ## Tools
 
-- `search_flights`: flights on a date, a round trip or a multi-city trip, from Google Flights and the metasearch in one list. Each itinerary shows once, at its lowest fare. The reply picks up to 3 options in full, with where to buy each, bags and fees, layovers and separate tickets: the cheapest, then each that adds a nonstop, a single ticket, a bag or another airport, with its other times at the same fare. The other itineraries come one line each, with the lowest fare per airline and stops. An airline to avoid, arrival hours, the longest trip or layover and a single ticket filter before the options are picked.
+- `search_flights`: flights on a date, a round trip or a multi-city trip, from Google Flights, every flight it has and not only the first batch it shows, and the metasearch in one list. Each itinerary shows once, at its lowest fare. The reply holds 5 flights, or up to 20 with `limit`: up to 3 options in full, with where to buy each, bags and fees, layovers and separate tickets, the cheapest, then each that adds a nonstop, a single ticket, a bag or another airport, with up to 2 other times at the same fare; then the cheapest other itineraries, one line each. It also gives the lowest fare per airline and stops. An airline to avoid, arrival hours, the longest trip or layover and a single ticket filter the whole list before the options are picked.
 - `cheapest_dates`: the lowest fare for each departure date in a range of up to 93 days, with live fares from airlines and agencies on the 5 most promising dates.
 - `find_airports`: airports by code, city (Spanish names too), airport name, region or country, the busiest first; a city code lists all its airports.
 
@@ -84,7 +84,7 @@ Commands:
     flights build                                  rebuild both images after changing the code, or after an uninstall
     flights test                                   offline tests inside the image, the launcher on bash 3.2, the shared container, --from with git
     flights selftest [--no-filters]                live check: searches, filters, MCP and its schemas, network blocking, cleanup; spends about 10 metasearch searches, 7 without the filters
-    flights audit [filters]                        live data checks against Google: pair prices, dates, a burst, the filters
+    flights audit [filters]                        live data checks against Google: pair prices, dates, a burst, the filters, the complete list
     flights image                                  tag of the core image, which follows its code
     flights images                                 tags of both images
 

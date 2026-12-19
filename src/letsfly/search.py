@@ -67,7 +67,7 @@ def flights(search):
     if len(search.dates) == 1:
         return outbounds, 0, reference
     # Google mixes both kinds by price, and a cheap codeshare must not take the place of a flight the airline sells
-    picked = sorted(outbounds, key=lambda outbound: not _sold_by(outbound, search.airlines))[:TOP_N]
+    picked = _expanded(sorted(outbounds, key=lambda outbound: not _sold_by(outbound, search.airlines)), search.airlines)
     expanded = list(POOL.map(lambda outbound: _returns(search, outbound), picked))
     errors = [backs for _, backs, _ in expanded if isinstance(backs, SearchError)]
     pairs = [(outbound, back) for outbound, backs, _ in expanded if not isinstance(backs, SearchError)
@@ -79,6 +79,29 @@ def flights(search):
         exist = any(exist for _, _, exist in expanded)
         raise exist and _filtered_out(search, RETURN_FILTERS) or _no_return(search)
     return pairs, len(errors), reference
+
+
+def _expanded(outbounds, airlines):
+    """The outbounds whose returns are asked for: the first TOP_N that are not one fare at another time, with the first
+    nonstop the airlines sell among them, so the other times of one fare cannot take every return page."""
+    seen, distinct = set(), []
+    for outbound in outbounds:
+        fare = (outbound.price, outbound.carry_on, outbound.checked, shape(outbound))
+        if fare not in seen:
+            seen.add(fare)
+            distinct.append(outbound)
+    picked = distinct[:TOP_N]
+    nonstop = next((outbound for outbound in distinct if not outbound.layovers and _sold_by(outbound, airlines)), None)
+    if nonstop is not None and all(outbound.layovers for outbound in picked):
+        picked[-1] = nonstop
+    return picked
+
+
+def shape(itinerary):
+    """All one direction is but its flights and times: where it starts and ends, where it connects, the airlines of its
+    legs and whether on separate tickets."""
+    return (itinerary.legs[0].origin, itinerary.legs[-1].destination, tuple(x.airport for x in itinerary.layovers),
+            tuple(leg.airline for leg in itinerary.legs), itinerary.self_transfer)
 
 
 def _nothing(search, pages):
@@ -197,7 +220,7 @@ def _returns(search, outbound):
 
 
 def _page(search, outbound=None):
-    data = page.fetch_ds1(tfs.search_page(search, search.dates, outbound))
+    data = page.fetch_ds1(tfs.search_page(search, search.dates, outbound, complete=True))
     if data is None:
         raise SearchUnreadable(NO_PAYLOAD[0].upper() + NO_PAYLOAD[1:])
     return data

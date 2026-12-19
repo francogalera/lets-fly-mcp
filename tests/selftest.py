@@ -196,7 +196,7 @@ def live_filters(mcp, schema):
                                                 for r in rows), f"{len(rows)} options" if rows else problem(timed))
     fits("search_flights with windows", schema, res)
 
-    res, american = search(origin="LHR", destination="JFK", date=DATE, airlines=["AA"])
+    res, american = search(origin="LHR", destination="JFK", date=DATE, airlines=["AA"], limit=20)
     shared = american.get("codeshares", [])
     check("MCP: codeshares come apart, with the number of the airline asked for",
           bool(shared) and all(any(n.startswith("AA") for n in [*r["out"]["flights"].split(), *r["out"].get("sold_as", {}).values()])
