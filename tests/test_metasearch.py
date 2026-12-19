@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import fake_metasearch as fake
-from fake_pages import page
+from fake_pages import leg, page, row
 from letsfly import __main__, client, links, metasearch, models, shared, tools
 
 NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
@@ -1121,8 +1121,8 @@ class Terminal(Base):
                 printed = self.terminal("dates", "EZE", "BOS", *days, "--stay", "14-16", "--details", "2").splitlines()
             self.assertEqual(dates.call_args, mock.call(origin="EZE", destination="BOS", start_date="2027-03-01", limit=10,
                                                         end_date="2027-03-31", trip_days=14, max_trip_days=16))
-            self.assertEqual(flights.call_args_list, [mock.call("EZE", "BOS", "2027-03-02", "2027-03-16", limit=1),
-                                                      mock.call("EZE", "BOS", "2027-03-09", "2027-03-25", limit=1)])
+            self.assertEqual(flights.call_args_list, [mock.call("EZE", "BOS", "2027-03-02", "2027-03-16", limit=4),
+                                                      mock.call("EZE", "BOS", "2027-03-09", "2027-03-25", limit=4)])
             self.assertEqual([line[:30] for line in printed[:6]], [
                 "1  Tue 02 Mar → Tue 16 Mar  US", "2  Tue 09 Mar → Thu 25 Mar  US", "3  Thu 11 Mar → Sat 27 Mar  US", "",
                 "3 dates · USD for 1 adult", ""])
@@ -1143,8 +1143,8 @@ class Terminal(Base):
         replied = json.loads(self.details(ONE_ROW, self.LATE, flags=("--json",), sweep=sweep))
         first, second, third = sweep["dates"]
         self.assertEqual(replied, dict(sweep, dates=[dict(first, search=ONE_ROW), dict(second, search=self.LATE), third]))
-        # As many others as search --json gives
-        self.assertEqual([call.kwargs["limit"] for call in self.searches.call_args_list], [3, 3])
+        # As many flights as search --json gives
+        self.assertEqual([call.kwargs.get("limit") for call in self.searches.call_args_list], [None, None])
 
     def test_details_failure_of_one_date_is_told_and_the_other_still_answers(self):
         for replies in ((ONE_ROW, self.LATE), (self.LATE, ONE_ROW)):
@@ -1190,6 +1190,26 @@ class Terminal(Base):
             client.fetch = real
         self.assertTrue(replied["flights"][0]["times"][0].startswith("2026-12-10 09:50 > 2026-12-11 00:30 JA711"))
         self.assertTrue(replied["others"][0].startswith("980.00 | American | google.com"))
+
+    def test_the_terminal_shows_the_same_options_times_and_limit_lines(self):
+        def via_scl(n, price, departs="06:00", carry_on=None):
+            return row([leg(f"JA{n}", "EZE", "SCL", f"2026-12-10 {departs}", "2026-12-10 09:00", "JetSMART"),
+                        leg(f"JA{n + 1}", "SCL", "BOS", "2026-12-10 11:00", "2026-12-10 23:00", "JetSMART")], price, 1020,
+                       carry_on=carry_on)
+        nonstop = row([leg("AA9", "EZE", "BOS", "2026-12-10 22:00", "2026-12-11 08:00", "American")], 900, 600)
+        real = client.fetch
+        client.fetch = lambda url: page([via_scl(10, 500), via_scl(20, 500, "07:00"), via_scl(30, 520, carry_on=1),
+                                         via_scl(40, 530), via_scl(50, 540), via_scl(60, 550), nonstop])
+        self.serve(fake.Session(fake.EMPTY))
+        try:
+            shown = self.terminal("search", "EZE", "BOS", "2026-12-10", "--limit", "2").splitlines()
+            plain = self.terminal("search", "EZE", "BOS", "2026-12-10")
+        finally:
+            client.fetch = real
+        prices = [m[1] for m in map(re.compile(r"\d+  (USD \d+)").match, shown) if m]
+        self.assertEqual(prices, ["USD 500", "USD 520", "USD 900", "USD 530", "USD 540"])
+        self.assertTrue(any(line.strip().startswith("also out at 07:00") for line in shown), shown)
+        self.assertIn("3 other flights from USD 530", plain)
 
     BACK = dict(ONE_ROW["flights"][0]["out"], route="BOS-EZE", flights="JA710", depart="2026-12-20 10:00",
                 arrive="2026-12-21 01:00", hours=13.0)
@@ -1252,7 +1272,8 @@ class Terminal(Base):
         reply = dict(ONE_ROW, others=[OTHER], others_total=1)
         with mock.patch.object(tools, "search_flights", return_value=reply) as search:
             printed = self.terminal("search", "EZE", "BOS", "2026-12-10").splitlines()
-        self.assertEqual(search.call_args.kwargs["limit"], 1)
+        # The 3 options and one line, whose price the last line quotes
+        self.assertEqual(search.call_args.kwargs["limit"], 4)
         self.assertEqual(printed[-1], "1 other flight from USD 980: --limit 5 shows it  ·  USD for 1 adult")
         self.assertTrue(printed[1].startswith("1  USD 720 (cheapest)  "), printed[1])
         self.assertNotIn("AA900", "\n".join(printed))
@@ -1260,7 +1281,18 @@ class Terminal(Base):
     def test_block_limit_reaches_the_search(self):
         with mock.patch.object(tools, "search_flights", return_value=ONE_ROW) as search:
             self.terminal("search", "EZE", "BOS", "2026-12-10", "--limit", "2")
-        self.assertEqual(search.call_args.kwargs["limit"], 2)
+        self.assertEqual(search.call_args.kwargs["limit"], 5)
+
+    def test_block_limit_reaches_the_search_past_what_the_mcp_takes(self):
+        with mock.patch.object(tools, "search_flights", return_value=ONE_ROW) as search:
+            self.terminal("search", "EZE", "BOS", "2026-12-10", "--limit", "18")
+        self.assertEqual(search.call_args.kwargs["limit"], 21)
+
+    def test_json_limit_asks_for_at_least_one_flight(self):
+        for given in ("0", "-1"):
+            with self.subTest(given), mock.patch.object(tools, "search_flights", return_value=ONE_ROW) as search:
+                self.terminal("search", "EZE", "BOS", "2026-12-10", "--json", "--limit", given)
+            self.assertEqual(search.call_args.kwargs["limit"], 1)
 
     def test_block_says_why_it_is_a_pick_unless_it_is_alone(self):
         first, second = ONE_ROW["flights"][0], dict(OTHER, adds=["nonstop", "other_airport"])

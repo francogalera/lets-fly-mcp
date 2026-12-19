@@ -5,6 +5,8 @@ from urllib.parse import quote
 PAGE = "https://www.google.com/travel/flights"
 BOOKING = "https://www.google.com/travel/flights/booking"
 MAX_U64 = (1 << 64) - 1
+# Without it Google sends only the first batch of its other flights, so a filter applied here can miss a cheaper one
+COMPLETE = "EgQIABABIgA"
 
 
 def _varint(value):
@@ -57,8 +59,9 @@ def _envelope(segments, one_way, adults, seat, pin=False):
     return base64.urlsafe_b64encode(payload).decode().rstrip("=")
 
 
-def search_page(search, dates, outbound=None):
-    """URL of the results page for search on dates; outbound pins the first direction to get its returns."""
+def search_page(search, dates, outbound=None, complete=False):
+    """URL of the results page for search on dates; outbound pins the first direction to get its returns, complete asks
+    for every flight Google has."""
     directions = [(search.origins, search.destinations, search.window),
                   (search.destinations, search.origins, search.return_window)]
     segments = b""
@@ -69,7 +72,8 @@ def search_page(search, dates, outbound=None):
         segments += _segment(origins, destinations, day, legs, search.stops - 1 if search.stops else None,
                              sorted(search.airlines), window)
     tfs = _envelope(segments, len(dates) == 1, search.adults, search.seat)
-    return f"{PAGE}?tfs={tfs}&hl=en&gl=US" + (f"&curr={search.currency}" if search.currency else "")
+    return (f"{PAGE}?tfs={tfs}" + (f"&tfu={COMPLETE}" if complete else "") + "&hl=en&gl=US"
+            + (f"&curr={search.currency}" if search.currency else ""))
 
 
 def booking_link(itineraries, seat, adults, currency):

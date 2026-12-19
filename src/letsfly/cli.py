@@ -159,7 +159,7 @@ def _parser():
     route(search)
     search.add_argument("date", metavar="DATE", help="YYYY-MM-DD")
     search.add_argument("return_date", nargs="?", metavar="RETURN", help="YYYY-MM-DD, for a round trip")
-    limit(search, None, "also show the N cheapest of the other flights; with --json, the lines in others, 3 by default")
+    limit(search, None, "also show the N cheapest of the other flights; with --json, the flights in the reply, 5 by default")
     dates = command("dates", "The cheapest dates to fly, in whole months or a range; 'flights search' shows the flights of one.",
                     "LHR JFK mar", "LHR JFK mar-apr --stay 14-21 --details 2", f"LHR JFK {out} {end}")
     route(dates)

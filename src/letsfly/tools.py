@@ -56,7 +56,7 @@ class Bags(TypedDict):
 Fee = Annotated[float | Literal["included"], "included in the fare, or the fee the seller quotes in USD; missing when it does not say"]
 Adds = Literal["nonstop", "single_ticket", "carry_on", "checked_bag", "other_airport"]
 
-TIMES = 5
+TIMES = 2
 # The terminal lines other times and itineraries up in columns, so it takes them as rows; the agent's reply keeps
 # one line each
 ROWS = False
@@ -80,7 +80,7 @@ class Flight(TypedDict):
     self_transfer: NotRequired[Annotated[bool, "Separate tickets: a missed connection is the traveller's problem"]]
     link: NotRequired[Annotated[str, "Short local link to this row's booking page"]]
     adds: NotRequired[Annotated[list[Adds], "What this option has that the cheaper ones lack; missing on the first"]]
-    times: NotRequired[Annotated[list[str], f"Other times at this fare, seller, bags and airports, each its own option: up to {TIMES}, one line each, every direction's depart > arrive, flights, hours and layovers, then the link"]]
+    times: NotRequired[Annotated[list[str], f"Other times at this fare, seller, bags and airports, each its own option: up to {TIMES}, outside limit, one line each, every direction's depart > arrive, flights, hours and layovers, then the link"]]
     times_total: NotRequired[Annotated[int, "How many other times there are, listed or not"]]
 
 
@@ -197,11 +197,11 @@ class Summary(TypedDict):
 class FlightsResult(TypedDict):
     currency: Currency
     count: Annotated[int, "Options in flights"]
-    flights: Annotated[list[Flight], "Up to 3 options, one itinerary each at its lowest fare: the cheapest, then each that adds something (adds)"]
-    others: Annotated[list[str], f"Every other itinerary, cheapest first, up to limit, one line each: {LINE}"]
+    flights: Annotated[list[Flight], "Up to 3 options, fewer when limit is lower, one itinerary each at its lowest fare: the cheapest, then each that adds something (adds)"]
+    others: Annotated[list[str], f"The cheapest other itineraries, as many as limit leaves after the options, one line each: {LINE}"]
     others_total: Annotated[int, "Itineraries outside flights, lines or not"]
     by_airline: NotRequired[Annotated[list[AirlineLowest], "Lowest fares per airline and stops over the whole result, before the filters but without avoid_airlines, cheapest airline first, up to 5"]]
-    codeshares: NotRequired[Annotated[list[dict], "Up to 3 rows like flights', with a partner's flight the airlines asked for also sell"]]
+    codeshares: NotRequired[Annotated[list[dict], "Up to 3 rows like flights', with a partner's flight the airlines asked for also sell, as many as limit leaves after the lines"]]
     codeshares_total: NotRequired[Annotated[int, "How many such rows the search found"]]
     note: NotRequired[Annotated[str, "Why some fares are missing"]]
     price_reference: NotRequired[Annotated[PriceReference, "The price reference of this search; missing when there is none"]]
@@ -319,15 +319,16 @@ def search_flights(
     adults: Annotated[int, Range(1, 9)] = 1,
     cabin: Literal["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] = "ECONOMY",
     currency: CurrencyCode = "USD",
-    limit: Annotated[int, Range(0, 20), "Lines in others"] = 3,
+    limit: Annotated[int, Range(1, 20), "Flights in the reply: options, then lines in others, then codeshares; times do not count"] = 5,
 ) -> FlightsResult:
-    """Flights on one date, or round trips with return_date, from every seller. flights: up to 3 options, cheapest
-    first, each after the first adding what the cheaper ones lack (adds), other times at that fare in times; others:
-    the rest, one line each. price: for all adults, on a round trip for the pair (price_estimated: the outbound's;
+    """Flights on one date, or round trips with return_date, from every seller. limit counts flights: up to 3 options
+    in flights, cheapest first, each after the first adding what the cheaper ones lack (adds), other times at that fare
+    in times; then others, the cheapest of the rest, one line each (others_total: all; a higher limit lists more); then
+    codeshares. price: for all adults, on a round trip for the pair (price_estimated: the outbound's;
     price_other_seller: maybe not the airline's, say so). null bags: not reported. self_transfer: separate tickets.
     AEP/EZE in route and change_of_airport: the next leg leaves from another airport. overnight: touches 00:00 to 05:00.
-    operated_by: who flies a leg when not the seller. codeshares: up to 3 rows with a partner's flight the airlines also
-    sell (number in sold_as): always mention them, apart. A constraint goes in its parameter, never in a second search.
+    operated_by: who flies a leg when not the seller. codeshares: a partner's flight the airlines also sell (number in
+    sold_as), apart; codeshares_total counts all. A constraint goes in its parameter, never in a second search.
     price_reference: typical, low to high, in price's terms. No flights: an error that says why."""
     constraints = (avoid_airlines, arrival_window, return_arrival_window, max_hours, max_layover_hours, single_ticket)
     if next_legs:
@@ -359,11 +360,7 @@ def _search(origin, destination, date, return_date, max_stops, airlines, departu
         if found.cost:
             return errors.result(found.error) | {"cost": found.cost}
         raise found.error
-    extra = {}
-    if found.shared:
-        extra["codeshares"] = _flight_rows(found.shared, query, query.currency, CODESHARE_ROWS, query.airlines)
-        extra["codeshares_total"] = len(found.shared)
-    return _reply(found, query, query.currency, limit, extra, every=not live, avoid=query.avoid)
+    return _reply(found, query, query.currency, limit, every=not live, avoid=query.avoid)
 
 
 def _multi_city(origin, destination, date, return_date, next_legs, max_stops, airlines, departure_window,
@@ -386,27 +383,32 @@ def _multi_city(origin, destination, date, return_date, next_legs, max_stops, ai
     return _reply(found, None, "USD", limit, avoid=limits.avoid if limits else frozenset())
 
 
-def _reply(found, query, currency, limit, extra=None, every=False, avoid=frozenset()):
-    """The options, the other lines, notes and sellers of one search's fares; extra (the codeshares) goes before the
-    notes. every: each row in flights up to limit, for the audit."""
+def _reply(found, query, currency, limit, every=False, avoid=frozenset()):
+    """The options, the other lines, the codeshares, notes and sellers of one search's fares. limit counts the flights
+    in that order; an option's other times come apart. every: each row in flights up to limit, for the audit."""
     def full(fare):
         return _joined_row(fare, query, currency, True)
+    room = CODESHARE_ROWS
     if every:
         rows = [full(f) for f in sorted(found.fares, key=lambda f: (f.price is None, f.price or 0))[:limit]]
         out = {"currency": currency, "count": len(rows), "flights": rows}
     else:
-        picked, rest = fares.options(found.fares)
+        picked, rest = fares.options(found.fares, min(fares.OPTIONS, limit))
         rows = []
         for fare, adds, times in picked:
             row = full(fare) | ({"adds": adds} if adds else {})
             rows.append(row | ({"times": [full(t) if ROWS else _time(full(t)) for t in times[:TIMES]],
                                 "times_total": len(times)}
                                if times else {}))
+        lines = rest[:limit - len(rows)]
+        room = min(room, limit - len(rows) - len(lines))
         out = {"currency": currency, "count": len(rows), "flights": rows,
-               "others": [full(f) if ROWS else _line(full(f)) for f in rest[:limit]], "others_total": len(rest)}
+               "others": [full(f) if ROWS else _line(full(f)) for f in lines], "others_total": len(rest)}
     if found.matrix:
         out["by_airline"] = _by_airline(found.matrix, avoid)
-    out |= extra or {}
+    if found.shared:
+        out["codeshares"] = _flight_rows(found.shared, query, currency, room, query.airlines)
+        out["codeshares_total"] = len(found.shared)
     if found.notes:
         out["note"] = ". ".join(found.notes)
     if found.reference:

@@ -57,15 +57,17 @@ def pair_prices():
 
 
 def dates_match_search():
-    """The cheapest price per date is the cheapest option a search for that date returns."""
+    """A search for a date finds the sweep's price for it or a lower one: its pages carry every flight, the sweep's only
+    Google's first batch."""
     agree = total = 0
     for origin, destination, trip in SWEEPS:
         rows = tools.google_dates(origin, destination, day(60), day(66), trip_days=trip, limit=60).get("dates", [])
         for row in rows[:2]:
             best = tools.google_flights(origin, destination, row["date"], row.get("return"), limit=1).get("flights", [])
             total += 1
-            agree += bool(best) and best[0]["price"] == row["price"]
-    check("cheapest_dates equals the cheapest search_flights row", total and agree == total, f"{agree}/{total}")
+            agree += bool(best) and best[0]["price"] is not None and best[0]["price"] <= row["price"]
+    check("the cheapest search_flights row costs no more than cheapest_dates", total and agree == total,
+          f"{agree}/{total}")
 
 
 def burst():
@@ -115,7 +117,7 @@ def _honored(name, query, inside):
 
 
 def _rows(query, outbound=None):
-    return search._decode_all(page.fetch_ds1(tfs.search_page(query, query.dates, outbound)))
+    return search._decode_all(page.fetch_ds1(tfs.search_page(query, query.dates, outbound, complete=True)))
 
 
 def _without_filters(query):
