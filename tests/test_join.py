@@ -9,7 +9,7 @@ from unittest import mock
 
 import fake_metasearch as fake
 from fake_pages import days, leg, page, row
-from test_decode import GLUED, NIGHT, REGIONAL
+from test_decode import NIGHT, REGIONAL
 from letsfly import links
 from letsfly.cli import progress, run
 from letsfly.mcp import server

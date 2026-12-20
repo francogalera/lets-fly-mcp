@@ -3,13 +3,10 @@ import functools
 import json
 import sys
 from datetime import date, timedelta
-from typing import Annotated, Literal
 
 from letsfly import errors, models, search, tools
 from letsfly.cli import args as cli_args, audit, progress, shared, text
-from letsfly.mcp.protocol import Range, replies
-from letsfly.tools import Code, Day, MetaFailure, MetaFlightsResult, NextLeg, Stops
-
+from letsfly.mcp.protocol import replies
 
 
 def main():
@@ -41,34 +38,11 @@ def find_airports(query, limit):
 
 
 @replies
-def meta_flights(
-    origin: Code,
-    destination: Code,
-    date: Day,
-    return_date: Annotated[str | None, "Return date YYYY-MM-DD; without it and without next_legs, one way"] = None,
-    next_legs: Annotated[list[NextLeg] | None, "Multi-city: the legs after the first, in order, up to 6 in all"] = None,
-    max_stops: Stops = "ANY",
-    airlines: Annotated[list[str] | None, "Only itineraries flown by these airlines, IATA codes"] = None,
-    departure_window: Annotated[str | None, "Hours the first leg may leave, for example 6-20"] = None,
-    return_window: Annotated[str | None, "Hours the return may leave, for example 18-23; needs return_date"] = None,
-    adults: Annotated[int, Range(1, 9)] = 1,
-    cabin: Literal["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] = "ECONOMY",
-    currency: Literal["USD"] = "USD",
-    limit: Annotated[int, Range(1, 20)] = 5,
-) -> MetaFlightsResult | MetaFailure:
-    """Live fares of every seller (agencies and airlines) for one trip: one way, round trip, or multi-city with
-    next_legs. price: total for all adults at the cheapest seller, whose site the link books (it may show
-    the price per person). bags 1 included, 0 not, null unknown; bag_fee, changes, refunds: included or
-    the fee, missing when unknown. self_transfer: separate tickets. summary: lowest per airline and stops, and the
-    index in flights of the cheapest nonstop, single ticket, with carry-on, with checked bag, and the fastest.
-    price_reference, some economy round trips: 90-day daily average per adult. Filters apply to the whole result:
-    never search again to filter or sort. metasearch_blocked: go on with search_flights. An error after a new
-    search started carries cost and budget too."""
+def meta_flights(origin, destination, date, return_date=None, limit=5):
+    """flights meta: one trip on the metasearch alone, its rows, summary, cost and budget."""
     request = search.FlightRequest(origin=origin, destination=destination, date=date, return_date=return_date,
-                                   next_legs=next_legs, max_stops=max_stops, airlines=airlines,
-                                   departure_window=departure_window, return_window=return_window,
-                                   adults=adults, cabin=cabin, currency=currency, limit=limit)
-    return tools.metasearch_flights(search.metasearch_only(request), currency, limit)
+                                   limit=limit)
+    return tools.metasearch_flights(search.metasearch_only(request), limit)
 
 
 def _run(command, args, as_json):
@@ -145,7 +119,3 @@ def _months(text):
     end_year = start.year + (last < first)
     end = date(end_year + (last == 12), last % 12 + 1, 1) - timedelta(days=1)
     return max(start, today).isoformat(), end.isoformat()
-
-
-if __name__ == "__main__":
-    sys.exit(main())

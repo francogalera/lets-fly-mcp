@@ -2,7 +2,7 @@
 import unittest
 from datetime import datetime, timezone
 
-from fake_pages import directions, leg, page, reference, row
+from fake_pages import leg, page, reference, row
 from letsfly import models
 from letsfly.cli import audit
 from letsfly.mcp import server
@@ -10,7 +10,6 @@ from letsfly.sources.google import client, decode
 
 # The tests' clock
 NOW = datetime(2026, 11, 1, 6, tzinfo=timezone.utc)
-TODAY = NOW.date()
 REGIONAL = row([leg("AA900", "EZE", "JFK", "2026-12-10 22:00", "2026-12-11 06:30", "American"),
                 leg("AA4357", "JFK", "BOS", "2026-12-11 08:15", "2026-12-11 09:40", "American",
                     "Republic Airways as American Eagle")], 980, 820, carry_on=1, checked=0)

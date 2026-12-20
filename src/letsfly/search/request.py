@@ -152,7 +152,7 @@ def date_search(request):
     stays = _stays(trip_days, max_trip_days)
     origins, destinations = airports.resolve(r.origin, "origin"), airports.resolve(r.destination, "destination")
     first = _segment_date(r.start_date, origins, destinations, "start_date")
-    start, end = _day(r.start_date), _day(r.end_date, "to_date", "end_date")
+    start, end = _day(r.start_date), _day(r.end_date, "end_date")
     if start > end:
         start, end = end, start
     if end < models.earliest_day():
@@ -265,10 +265,10 @@ def _shift(day, days):
     return (_day(day) + timedelta(days=days)).strftime("%Y-%m-%d")
 
 
-def _day(text, field=None, param=None):
+def _day(text, param=None):
     try:
         return datetime.strptime(text, "%Y-%m-%d").date()
     except ValueError as e:
-        if field is None:
+        if param is None:
             raise
         raise ValidationError(f"'{text}' is not a date: YYYY-MM-DD", param) from e

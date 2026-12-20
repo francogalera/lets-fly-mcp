@@ -36,6 +36,7 @@ class Dates:
 def dates(request, step=None):
     """The cheapest fare per departure date of the range, each date at its cheapest stay, and its best dates confirmed
     live unless request.live is False. step, when given, hears how far it is."""
+    step = step or (lambda text: None)
     query, days, stays = checks.date_search(request)
     found = _sweep(query, days, stays, request.adults, request.max_stops, request.live, step)
     found.currency, found.winners = query.currency, _winners(found)
@@ -51,9 +52,9 @@ def _winners(found):
     return sorted(best.values(), key=lambda row: row[2])
 
 
-def _sweep(query, days, stays, adults, max_stops, live, step=None):
+def _sweep(query, days, stays, adults, max_stops, live, step):
     """Google's sweep of the range over every stay, one row per date at its cheapest stay, then its best dates
-    confirmed live on every seller. live=False sweeps alone. step, when given, hears how far it is."""
+    confirmed live on every seller. live=False sweeps alone."""
     pairs, missing, partial, verifying = google.dates(query, days, stays, step)
     sweep, ties = _per_date(pairs)
     trip = metasearch_trip(query) if live and sweep else None
@@ -90,13 +91,12 @@ def _stay(pair):
     return (date.fromisoformat(back) - date.fromisoformat(day)).days if back else 0
 
 
-def _confirm(trip, sweep, stays, adults, max_stops, step=None):
+def _confirm(trip, sweep, stays, adults, max_stops, step):
     """The live lowest fare on the sweep's cheapest dates and on the trips other users found cheapest, searched one at
     a time on this thread: ({(day, return): offer}, cost, every trip searched, seconds until every seller is back, the
     error that stopped it). A stored trip keeps its return when its stay is one of a range's; else its price only
     picks a date, searched with the sweep's return. A trip whose live search does not beat the sweep keeps the
     sweep's fare."""
-    step = step or (lambda text: None)
     origin, destination = trip[0][0], trip[0][1]
     backs = {day: back for day, back, _ in sweep}
     candidates = [(day, back) for day, back, _ in sorted(sweep, key=lambda d: d[2])][:GOOGLE_TOP]

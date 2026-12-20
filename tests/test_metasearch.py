@@ -557,18 +557,6 @@ class FlightsTool(Base):
         self.assertEqual([r["price"] for r in out["flights"]], [800.25, 950.0, 1100.0])
         self.assertEqual((out["count"], out["summary"]["cheapest_nonstop"]), (3, 2))
 
-    def test_filters_apply_to_the_whole_result(self):
-        self.assertEqual([r["price"] for r in self.run_tool(max_stops="NON_STOP")["flights"]], [1100.0])
-        self.assertEqual([r["price"] for r in self.run_tool(airlines=["LA"])["flights"]], [950.0])
-        self.assertEqual([r["price"] for r in self.run_tool(departure_window="20-23")["flights"]], [1100.0])
-        self.assertEqual([r["price"] for r in self.run_tool(return_window="12-13")["flights"]], [800.25, 950.0])
-        self.assertEqual(metasearch.budget()["used_last_hour"], 1)
-
-    def test_filters_that_leave_nothing_say_which(self):
-        out = self.run_tool(airlines=["AA"])
-        self.assertEqual((out["error"]["type"], out["error"]["param"]), ("filtered_out", "airlines"))
-        self.assertIn("costs nothing", out["error"]["hint"])
-
     def test_an_empty_result_is_no_flights_and_says_it_can_be_spurious(self):
         self.serve(fake.Session(result=fake.EMPTY, versions=("final",)))
         error = self.run_tool()["error"]
@@ -579,44 +567,34 @@ class FlightsTool(Base):
     def test_an_error_after_a_new_search_carries_its_cost_and_the_budget(self):
         budget = {"used_last_hour": 1, "streak_started_at": "2026-11-10T12:00:00Z", "streak_seconds": 0,
                   "safe_streak_seconds": 240, "shared": False}
-        out = self.run_tool(airlines=["AA"])
-        self.assertEqual((out["error"]["type"], out["cost"], out["budget"]), ("filtered_out", 1, budget))
         self.serve(fake.Session(override={"/flights/pull/": fake.Response(status=502, text="")}))
-        out = self.run_tool(date="2027-04-15")
-        self.assertEqual((out["error"]["type"], out["cost"], out["budget"]["used_last_hour"]), ("metasearch_http", 1, 2))
+        out = self.run_tool()
+        self.assertEqual((out["error"]["type"], out["cost"], out["budget"]), ("metasearch_http", 1, budget))
         self.serve(fake.Session(result=fake.EMPTY, versions=("final",)))
         out = self.run_tool(date="2027-04-16")
-        self.assertEqual((out["error"]["type"], out["cost"], out["budget"]["used_last_hour"]), ("no_flights", 1, 3))
+        self.assertEqual((out["error"]["type"], out["cost"], out["budget"]["used_last_hour"]), ("no_flights", 1, 2))
 
     def test_a_block_after_the_spend_shows_in_the_budget_with_or_without_the_proxy(self):
         self.serve(fake.Session(override={"/flights/pull/": fake.Response(status=429, text="")}))
         for says in ({}, {"/budget/spend": {"used_last_hour": 3, "streak_seconds": 30, "streak_resets_in": 600}}):
             with self.subTest(proxy=bool(says)):
                 metasearch._blocked[0], self.proxy_says = None, says
-                out = self.run_tool(adults=len(says) + 1)
+                out = self.run_tool(date=("2027-04-14", "2027-04-15")[bool(says)])
                 self.assertEqual((out["error"]["type"], out["budget"]["blocked_at"]),
                                  ("metasearch_blocked", "2026-11-10T12:00:00Z"))
                 self.assertIn("Ask the user", out["budget"]["warning"])
 
     def test_an_error_that_spent_no_search_carries_no_budget(self):
-        self.run_tool()
-        self.assertEqual(set(self.run_tool(airlines=["AA"])), {"error"})
+        self.assertEqual(set(self.run_tool(return_date="2027-04-10")), {"error"})
         self.serve(fake.Session(override={"/flights/search": fake.Response(status=502, text="")}))
         self.assertEqual(set(self.run_tool(date="2027-04-15")), {"error"})
-        self.assertEqual(set(self.run_tool(return_window="12-13", return_date=None)), {"error"})
-
-    def test_the_90_day_history_is_economy_only(self):
-        self.serve(fake.Session(graph={"statsLast90": [{"avg_price": 900, "created": "2026-09-01"}]}))
-        self.assertNotIn("price_reference", self.run_tool(cabin="BUSINESS"))
-        self.assertIn("statsLast90(", self.session.calls[0][1]["query"])
-        self.assertIn("price_reference", self.run_tool(adults=2))
 
     def test_two_codes_of_one_city_are_refused_before_any_search(self):
         for origin, destination in (("BUE", "AEP"), ("EZE", "AEP"), ("NYC", "JFK"), ("JFK", "EWR")):
             with self.subTest(f"{origin}-{destination}"):
                 error = run.meta_flights(origin, destination, "2027-04-14")["error"]
                 self.assertEqual((error["type"], error["param"]), ("invalid_request", "destination"))
-        error = run.meta_flights("EZE", "MAD", "2027-05-03", next_legs=[
+        error = server.search_flights("EZE", "MAD", "2027-05-03", next_legs=[
             {"origin": "MAD", "destination": "MAD", "date": "2027-05-10"}])["error"]
         self.assertEqual(error["param"], "next_legs")
         self.assertEqual(self.session.calls, [])
@@ -645,23 +623,23 @@ class FlightsTool(Base):
         self.assertEqual(out["count"], 3)
 
     def test_a_city_code_and_a_multi_city_trip_go_in_the_key(self):
-        run.meta_flights("BUE", "MAD", "2027-05-03", next_legs=[{"origin": "BCN", "destination": "BUE",
-                                                                          "date": "2027-05-17"}])
+        server.search_flights("BUE", "MAD", "2027-05-03", next_legs=[{"origin": "BCN", "destination": "BUE",
+                                                                     "date": "2027-05-17"}])
         self.assertEqual(self.searched()["s"], "BUE-MAD.3-5-2027.BCN-BUE.17-5-2027")
 
     def test_a_trip_is_checked_before_any_search(self):
-        for arguments, param in (({"next_legs": [{"origin": "BCN", "destination": "EZE", "date": "2027-05-17"}]}, "next_legs"),
-                                 ({"return_date": "2027-04-10"}, "return_date"),
-                                 ({"origin": "EZE,AEP"}, "origin"),
-                                 ({"return_date": None, "return_window": "6-9"}, "return_window")):
+        for arguments, param in (({"return_date": "2027-04-10"}, "return_date"), ({"origin": "EZE,AEP"}, "origin")):
             with self.subTest(param):
                 self.assertEqual(self.run_tool(**arguments)["error"]["param"], param)
+        later = [{"origin": "BCN", "destination": "EZE", "date": "2027-05-17"}]
+        self.assertEqual(server.search_flights("EZE", "MAD", "2027-04-14", "2027-04-28", next_legs=later)["error"]["param"],
+                         "next_legs")
         self.assertEqual(self.session.calls, [])
 
-    def test_the_same_search_again_costs_nothing_even_with_other_filters(self):
+    def test_the_same_search_again_costs_nothing(self):
         self.run_tool()
-        out = self.run_tool(max_stops="NON_STOP")
-        self.assertEqual((out["cost"], out["budget"]["used_last_hour"], out["count"]), (0, 1, 1))
+        out = self.run_tool(limit=1)
+        self.assertEqual((out["cost"], out["budget"]["used_last_hour"]), (0, 1))
 
     def test_an_incomplete_search_says_so(self):
         self.serve(fake.Session(versions=(4,)))
@@ -689,7 +667,7 @@ class SharedBudget(Base):
     def test_a_cached_search_reads_the_count_once(self):
         self.proxy_says = {"/budget/spend": {"used_last_hour": 4}, "/budget": {"used_last_hour": 6}}
         self.run_tool()
-        out = self.run_tool(max_stops="NON_STOP")
+        out = self.run_tool(limit=1)
         self.assertEqual((out["cost"], out["budget"]["used_last_hour"]), (0, 6))
         self.assertEqual(self.proxied, [self.SPEND, self.READ])
 
@@ -1411,6 +1389,15 @@ class MetaConstraints(Base):
                  ({"max_layover_hours": 3}, ["IB6800", "IB6844", "LA8023"]),
                  ({"arrival_window": "10-17"}, ["IB6844", "JA3070"]),
                  ({"return_arrival_window": "0-2"}, ["JA3070", "LA8023"]))
+        for arguments, flights in cases:
+            with self.subTest(arguments):
+                self.assertEqual(self.kept(**arguments), flights)
+
+    def test_the_filters_in_googles_url_drop_the_meta_offers_they_rule_out(self):
+        # Nonstop both ways: IB6844 and IB6800. Only LA's legs: LA8023. The return leaving 12 to 13: UX25 12:10, LA705 13:00
+        cases = (({"max_stops": "NON_STOP"}, ["IB6800", "IB6844"]),
+                 ({"airlines": ["LA"]}, ["LA8023"]),
+                 ({"return_window": "12-13"}, ["JA3070", "LA8023"]))
         for arguments, flights in cases:
             with self.subTest(arguments):
                 self.assertEqual(self.kept(**arguments), flights)

@@ -17,9 +17,6 @@ from letsfly import errors
 PROTOCOL = "2025-06-18"
 READ_ONLY = {"readOnlyHint": True, "idempotentHint": True}
 TYPES = {str: "string", int: "integer", bool: "boolean", float: "number", type(None): "null", dict: "object"}
-# Appended to the tool's description, so the agent plans with it
-COSTS = {"expensive": "EXPENSIVE: each call spends 1 search from this IP, which the metasearch can block for hours; "
-                      "the reply carries cost and budget. Never call it twice for the same search."}
 _tools = {}
 _instructions = None
 _out = threading.Lock()
@@ -42,11 +39,11 @@ def replies(fn):
     return call
 
 
-def tool(name=None, cost=None):
-    """Registers fn as a tool; cost (a key of COSTS) adds its line to the description."""
+def tool(name=None):
+    """Registers fn as a tool."""
     def register(fn):
         call = replies(fn)
-        description = (inspect.getdoc(fn) or "") + (f"\n{COSTS[cost]}" if cost else "")
+        description = inspect.getdoc(fn) or ""
         _tools[name or fn.__name__] = (call, _input_schema(fn), _output_schema(fn), description)
         return call
     return register

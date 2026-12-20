@@ -35,13 +35,12 @@ class Found:
 
 @dataclass
 class Meta:
-    """One trip on the metasearch alone: the offers the filters keep, its own table and history, or the error that
-    came after a search was spent."""
+    """One trip on the metasearch alone: its offers, its own table and history, or the error that came after a search
+    was spent."""
     offers: list = field(default_factory=list)
     matrix: list = field(default_factory=list)
     complete: bool = True
     history: list | None = None
-    cabin: str = "ECONOMY"
     cost: int = 0
     budget: dict | None = None
     error: Exception | None = None
@@ -50,6 +49,7 @@ class Meta:
 def flights(request, step=None):
     """One trip on both sources, or a multi-city trip, which only the metasearch prices as one. A failure that left no
     fare comes back in error. step, when given, hears what the search waits on."""
+    step = step or (lambda text: None)
     if request.next_legs:
         legs, codes, hours, limits = checks.multi_city(request)
         found = _multi_city(legs, request.adults, request.cabin, request.max_stops, codes, hours, limits)
@@ -62,39 +62,20 @@ def flights(request, step=None):
 
 
 def metasearch_only(request):
-    """One trip on the metasearch alone, filtered as Google's URL would be. Raises NoFlights or FilteredOut, or any
-    error, unless a search was spent: then it comes back in error, so the reply still carries the budget."""
+    """One trip on the metasearch alone. Raises NoFlights, or any error, unless a search was spent: then it comes back
+    in error, so the reply still carries the budget."""
     legs = checks.meta_legs(request)
-    codes = checks.airline_codes(request.airlines)
-    hours = checks.departure_window(request.departure_window)
-    back_hours = checks.departure_window(request.return_window, "return_window")
-    if back_hours and not request.return_date:
-        raise models.ValidationError("The return window needs a return date", "return_window")
     try:
         result, cost = metasearch.search(legs, request.adults, request.cabin, round_trip=bool(request.return_date))
-        kept = _kept(result, cost, legs, request.max_stops, codes, hours, back_hours)
+        if not result["offers"]:
+            raise google.NoFlights(f"The metasearch has no flights for {metasearch.key(legs)} ({cost} search spent)",
+                                   "date", "It sometimes answers empty for a few minutes: if search_flights finds flights, "
+                                   "say the metasearch had none now; retrying spends 1 more search")
     except Exception as e:  # noqa: BLE001 - a spent search must reach the budget whatever failed after it
         if not metasearch.spent():
             raise
         return Meta(cost=1, budget=metasearch.budget(), error=e)
-    return Meta(kept, result["matrix"], result["complete"], result["history"], request.cabin, cost, metasearch.budget())
-
-
-def _kept(result, cost, legs, max_stops, codes, hours, back_hours):
-    """The offers the filters keep, or NoFlights or FilteredOut."""
-    if not result["offers"]:
-        raise google.NoFlights(f"The metasearch has no flights for {metasearch.key(legs)} ({cost} search spent)", "date",
-                               "It sometimes answers empty for a few minutes: if search_flights finds flights, say "
-                               "the metasearch had none now; retrying spends 1 more search")
-    filters = {"max_stops": max_stops != "ANY", "airlines": bool(codes), "departure_window": bool(hours),
-               "return_window": bool(back_hours)}
-    kept = [o for o in result["offers"] if choose.keeps(o, max_stops, codes, hours, back_hours)]
-    if not kept:
-        named = [name for name, on in filters.items() if on]
-        raise google.FilteredOut(f"The metasearch has {len(result['offers'])} itineraries, but {', '.join(named)} leave "
-                                 "none", named[0] if len(named) == 1 else None,
-                                 "Relax them: the same search again within 15 minutes costs nothing")
-    return kept
+    return Meta(result["offers"], result["matrix"], result["complete"], result["history"], cost, metasearch.budget())
 
 
 def _google(trips):
@@ -105,7 +86,7 @@ def _google(trips):
                    bool(back and back.price is None and outbound.price is not None), trip=trip)
 
 
-def _offers(offers, max_stops, codes, hours, back_hours, limits=None, dictionary=None):
+def _offers(offers, max_stops, codes, hours, back_hours, limits, dictionary):
     names = google.airline_names(d for o in offers for d in o.directions)
     # An airline that only flies a leg reaches the offer as its name: the result's own dictionary maps it to its code
     for code, name in (dictionary if isinstance(dictionary, dict) else {}).items():
@@ -132,7 +113,7 @@ def metasearch_trip(query):
 
 
 def unpriced(query):
-    """Why only Google priced a trip _trip turned down."""
+    """Why only Google priced a trip metasearch_trip turned down."""
     if query.currency != "USD":
         return "Fares from some sellers only: the other sellers price in USD only"
     return "Fares from some sellers only: every seller takes one airport, or the airports of one city, per side"
@@ -165,10 +146,9 @@ def live_search(legs, adults, cabin, round_trip):
         return None, int(metasearch.spent()), e, None
 
 
-def _both(query, max_stops, cabin, live, step=None):
+def _both(query, max_stops, cabin, live, step):
     """Both sources for one trip, the metasearch on its own thread while Google loads, joined. live=False asks Google
     alone. A Google error with no fare at all comes back in error, for the caller to raise."""
-    step = step or (lambda text: None)
     legs = metasearch_trip(query) if live else None
     meta = LIVE.submit(live_search, legs, query.adults, cabin, len(legs) == 2) if legs else None
     step(f"{query.dates[0]}: asking Google Flights" + ", airlines and agencies" * bool(meta))
@@ -206,7 +186,7 @@ def _both(query, max_stops, cabin, live, step=None):
                  google_error if not fares else None)
 
 
-def _multi_city(legs, adults, cabin, max_stops, codes, hours, limits=None):
+def _multi_city(legs, adults, cabin, max_stops, codes, hours, limits):
     """A multi-city trip, which only the metasearch prices as one. Its error comes back in error."""
     result, cost, error, pause = LIVE.submit(live_search, legs, adults, cabin, False).result()
     if error:
@@ -230,7 +210,7 @@ def _multi_city(legs, adults, cabin, max_stops, codes, hours, limits=None):
 def _filtered_out(max_stops, codes, hours, limits):
     """FilteredOut for a multi-city trip, naming the filters set."""
     names = [name for name, on in (("max_stops", max_stops != "ANY"), ("airlines", codes), ("departure_window", hours))
-             if on] + [google.FILTERS[f] for f in google.FILTERS if limits is not None and getattr(limits, f, None)]
+             if on] + [google.FILTERS[f] for f in google.FILTERS if getattr(limits, f, None)]
     said = ", ".join(names) or "the filters"
     return google.FilteredOut(f"{said} {'leaves' if len(names) == 1 else 'leave'} no itinerary",
                               names[0] if len(names) == 1 else None)
