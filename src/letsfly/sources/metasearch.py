@@ -3,6 +3,7 @@ IP; polls, pulls and GraphQL are free. The host is named here and in bin/flights
 Flow, as the web runs it: the results page's query, search, meta every EVERY s until "final", one pull."""
 import base64
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -16,8 +17,8 @@ import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from letsfly import airports, egress, links, models, shared
-from letsfly.decode import _overnight
+from letsfly import airports, models
+from letsfly.sources import egress
 from letsfly.errors import FlightsError
 from letsfly.models import Itinerary, Layover, Leg, ParseError
 
@@ -53,8 +54,12 @@ sleep = time.sleep
 _local = threading.local()
 _searching = threading.Lock()
 _cache: dict = {}
+# bin/flights sets it for the container the terminal's commands share; without it a process keeps to itself
+SHARED = os.environ.get("FLIGHTS_SHARED") == "1"
 # The same cache for the commands that share a container, a file per search
 RESULTS = "/tmp/flights-results"
+# Each command of that container holds it while it searches
+SEARCH = "/tmp/flights-search"
 # Sellers and airlines write their own names, and the agent reads them as text and terminals print them
 NAME_MAX = 60
 _spent: list[datetime] = []
@@ -116,7 +121,7 @@ class Offer:
     bag_fee: float | str | None  # "included", the fee in the result's currency, or None when the seller gives none
     changes: float | str | None
     refunds: float | str | None
-    link: str | None
+    link: str | None  # the seller's page, as the API gives it
     site: str | None  # the host the link opens, in punycode when not ASCII
 
 
@@ -149,7 +154,7 @@ def search(legs, adults, cabin, round_trip=False, until_paused=False):
     for a go-ahead; the cache still answers."""
     k = (key(legs), adults, cabin)
     vars(_local).pop("spend", None)
-    with _searching, shared.one_at_a_time():
+    with _searching, _one_at_a_time():
         kept = _recall(k)
         if kept:
             return kept, 0
@@ -193,10 +198,9 @@ def _result(packed, final, history):
 
 def _recall(k):
     """The result of the same search in the last CACHE_FOR, or None."""
-    if k not in _cache and shared.ON:
+    if k not in _cache and SHARED:
         with contextlib.suppress(OSError), open(_file(k), "rb") as f:
             at, packed, final, history = json.loads(zlib.decompress(f.read()))
-            # Read from the reply, its links are printed again, so this command's recorder keeps them too
             _cache[k] = datetime.fromisoformat(at), _result(packed, final, history)
     at, result = _cache.get(k, (None, None))
     return result if result and models.now() - at < CACHE_FOR else None
@@ -204,7 +208,7 @@ def _recall(k):
 
 def _remember(k, result, packed):
     _cache[k] = (models.now(), result)
-    if not shared.ON:
+    if not SHARED:
         return
     data = json.dumps([models.now().isoformat(), packed, result["complete"], result["history"]]).encode()
     # A full /tmp only costs the next command a search
@@ -216,6 +220,17 @@ def _remember(k, result, packed):
         with open(f"{_file(k)}.tmp", "wb") as f:
             f.write(zlib.compress(data, 1))
         os.replace(f"{_file(k)}.tmp", _file(k))
+
+
+@contextlib.contextmanager
+def _one_at_a_time():
+    """Waits for the other commands of the container that are searching; alone in its process, for none."""
+    if not SHARED:
+        yield
+        return
+    with open(SEARCH, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def _file(k):
@@ -418,7 +433,8 @@ def _direction(segment, index, best, names):
                 text(names.get(f["operatingAirline"], f["operatingAirline"])) if f.get("operatingAirline") else None)
             for f in flights]
     layovers = [Layover(a.destination, int((b.departs - a.arrives).total_seconds() // 60),
-                        _overnight(a.arrives, b.departs), a.destination != b.origin) for a, b in zip(legs, legs[1:])]
+                        models.overnight(a.arrives, b.departs), a.destination != b.origin)
+                for a, b in zip(legs, legs[1:])]
     return Itinerary(legs, None, int(segment["duration"]), layovers, any(f.get("selfTransfer") for f in flights),
                      _all(_at(best.get("cabinBaggageIncluded"), index)), _all(_at(best.get("baggageIncluded"), index)))
 
@@ -467,8 +483,8 @@ def _amount(value):
 
 def _link(encoded):
     """The seller's page and its host, (None, None) when there is none: base64 with its % escaped; relative ones hang
-    from the web. A POST redirect is no link, nor is a url that is not plain https or whose host is not a DNS name in
-    ASCII or punycode, since neither could be shown, or would be shown as another name."""
+    from the web. A POST redirect is no link, nor is a url whose host is not a DNS name in ASCII or punycode, since it
+    could not be shown, or would be shown as another name. Whether it is a plain https link the reply checks."""
     if not encoded:
         return None, None
     raw = urllib.parse.unquote(encoded)
@@ -479,8 +495,6 @@ def _link(encoded):
     if url.startswith("/flights/postredir"):
         return None, None
     url = WEB + url if url.startswith("/") else url
-    if not links.valid(links.key(url), url):
-        return None, None
     try:
         host = urllib.parse.urlsplit(url).hostname
         site = host.encode("idna").decode()
@@ -490,7 +504,7 @@ def _link(encoded):
         return None, None
     if not same or not HOST.fullmatch(site):
         return None, None
-    return links.short(url), site
+    return url, site
 
 
 def _get(path, params, headers=None, timeout=TIMEOUT):
