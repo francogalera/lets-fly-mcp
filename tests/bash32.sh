@@ -38,9 +38,9 @@ case "$*" in
     if [ -e /tmp/old-engine ]; then echo "[{\"Subnet\":\"172.20.0.0/16\",\"Gateway\":\"172.20.0.1\"}]"
     else echo "[{\"Subnet\":\"172.20.0.0/16\"}]"; fi ;;
 esac'
-# cli.py answers 10, which lets the command run, unless /tmp/cli-exits says otherwise
+# args.py answers 10, which lets the command run, unless /tmp/cli-exits says otherwise
 stub python3 'echo "$*" >> /tmp/python3.log
-case "$*" in *letsfly/cli.py*) exit "$(cat /tmp/cli-exits 2>/dev/null || echo 10)" ;; esac
+case "$*" in *letsfly/cli/args.py*) exit "$(cat /tmp/cli-exits 2>/dev/null || echo 10)" ;; esac
 cat > /dev/null'
 export PATH=/tmp/bin:/usr/local/bin HOME=/tmp
 ln -s /tmp/r/bin/flights /tmp/bin/flights
@@ -48,7 +48,7 @@ ln -s /tmp/r/bin/flights /tmp/bin/flights
 fail() { echo "FAIL bash 3.2: $1" >&2; exit 1; }
 [ "$BASH_VERSION" != "${BASH_VERSION#3.2}" ] || fail "runs on bash $BASH_VERSION"
 tag=$(flights image) && [ "$tag" = "$IMAGE" ] || fail "image tag $tag, the host has $IMAGE"
-# What cli.py does not let run ends with its code: no command, the MCP server included, starts on --help
+# What args.py does not let run ends with its code: no command, the MCP server included, starts on --help
 asked() {
   local want="$1" rc=0
   echo "$want" > /tmp/cli-exits
@@ -56,7 +56,7 @@ asked() {
   flights "$@" > /tmp/out 2>&1 || rc=$?
   rm /tmp/cli-exits
   [ "$rc" = "$want" ] && [ ! -s /tmp/out ] && [ ! -e /tmp/docker.log ] || fail "flights $*: $rc $(cat /tmp/out /tmp/docker.log)"
-  grep -q "^-I /tmp/r/src/letsfly/cli.py $*\$" /tmp/python3.log || fail "cli.py not asked: $(cat /tmp/python3.log)"
+  grep -q "^-I /tmp/r/src/letsfly/cli/args.py $*\$" /tmp/python3.log || fail "args.py not asked: $(cat /tmp/python3.log)"
 }
 for command in mcp build links image images test selftest; do asked 0 "$command" --help; done
 asked 2 serch
@@ -68,7 +68,7 @@ flights help update || fail "flights help update"
 XDG_STATE_HOME=/tmp/state flights search EZE GRU 2026-12-10 2> /tmp/err | cat ||
   fail "search exited $?: $(cat /tmp/err)"
 ! grep -q 'unbound variable' /tmp/err || fail "$(cat /tmp/err)"
-grep -q "^run --rm --init --pull never -d .* --name flights-.* $IMAGE python -I -m letsfly.shared 900\$" \
+grep -q "^run --rm --init --pull never -d .* --name flights-.* $IMAGE python -I -m letsfly.cli.shared 900\$" \
   /tmp/docker.log || fail "no shared core: $(cat /tmp/docker.log)"
 grep -q "^exec -i flights-[0-9]*-[0-9]*-core python -I -m letsfly search EZE GRU 2026-12-10\$" \
   /tmp/docker.log || fail "the search did not run in it: $(cat /tmp/docker.log)"
@@ -97,7 +97,7 @@ for engine in rejects ignores; do
   echo "$engine" > /tmp/old-engine
   : > /tmp/docker.log
   flights airports london > /dev/null 2> /tmp/err && grep -q 'Docker Engine 28' /tmp/err &&
-    grep -q "^run .* letsfly.shared 900\$" /tmp/docker.log || fail "an Engine that $engine the mode: $(cat /tmp/err)"
+    grep -q "^run .* letsfly.cli.shared 900\$" /tmp/docker.log || fail "an Engine that $engine the mode: $(cat /tmp/err)"
   [ "$engine" = ignores ] ||
     grep -q "^network create --internal --label flights.pid=[0-9]* --label flights.home=/tmp/r flights-[0-9-]*\$" \
       /tmp/docker.log || fail "no network without the mode: $(cat /tmp/docker.log)"
@@ -113,7 +113,7 @@ for engine in ignores ""; do
   if [ -n "$engine" ]; then grep -q 'Docker Engine 28' /tmp/err; else [ ! -s /tmp/err ]; fi ||
     fail "flights _isolation on an Engine that ${engine:-keeps} the mode said: $(cat /tmp/err)"
 done
-! grep -q "cli.py _isolation" /tmp/python3.log || fail "cli.py asked about _isolation"
+! grep -q "args.py _isolation" /tmp/python3.log || fail "args.py asked about _isolation"
 # A script learns from the launcher what the core exited with
 rc=0
 echo 2 > /tmp/core-exits
@@ -131,7 +131,7 @@ grep -q "^exec -i flights-1-1-core " /tmp/docker.log || fail "another session: $
 touch /tmp/ending
 : > /tmp/docker.log
 flights airports london > /dev/null 2> /tmp/err && [ ! -s /tmp/err ] || fail "a command in an ending session: $(cat /tmp/err)"
-grep -q "^run .* letsfly.shared 900\$" /tmp/docker.log && ! grep -q "^exec -i flights-1-1-core " /tmp/docker.log ||
+grep -q "^run .* letsfly.cli.shared 900\$" /tmp/docker.log && ! grep -q "^exec -i flights-1-1-core " /tmp/docker.log ||
   fail "an ending session used: $(cat /tmp/docker.log)"
 ! grep -q "^rm -f flights-1-1-core" /tmp/docker.log || fail "a session that may be busy removed: $(cat /tmp/docker.log)"
 rm /tmp/ending

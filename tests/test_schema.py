@@ -7,7 +7,10 @@ from unittest import mock
 
 from fake_pages import days, leg, page, reference, row
 import fake_metasearch
-from letsfly import client, errors, mcp, metasearch, models, tools
+from letsfly import errors, models
+from letsfly.mcp import protocol as mcp, server
+from letsfly.sources import metasearch
+from letsfly.sources.google import client
 from test_decode import BACK, GLUED, NIGHT, NOW, REGIONAL
 from test_mcp import converse
 
@@ -73,12 +76,12 @@ class OutputSchema(unittest.TestCase):
 
     def test_flights_fit(self):
         client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED, GLUED_LATER])
-        out = tools.search_flights("EZE", "BOS", "2026-12-10")
+        out = server.search_flights("EZE", "BOS", "2026-12-10")
         self.assertEqual(([len(r.get("times", [])) for r in out["flights"]], len(out["others"])), ([1, 0], 1))
         self.fits("search_flights", out)
         outbounds = iter([[REGIONAL, NIGHT, GLUED]])
         client.fetch = lambda url: page(next(outbounds, [BACK]))
-        out = tools.search_flights("EZE", "BOS", "2026-12-10", "2026-12-20")
+        out = server.search_flights("EZE", "BOS", "2026-12-10", "2026-12-20")
         self.assertEqual(sum(1 + len(r.get("times", [])) for r in out["flights"]) + out["others_total"], 3)
         self.fits("search_flights", out)
 
@@ -87,7 +90,7 @@ class OutputSchema(unittest.TestCase):
         partial = [2, [None, 48], None, None, None, None, 1, None, None, None, None]
         for block in (full, reference(3, 1111, 1036, 980, 1200), partial):
             client.fetch = lambda url, block=block: page([REGIONAL], block)
-            out = tools.search_flights("EZE", "BOS", "2026-12-10")
+            out = server.search_flights("EZE", "BOS", "2026-12-10")
             self.assertIn("price_reference", out)
             self.fits("search_flights", out)
 
@@ -97,17 +100,17 @@ class OutputSchema(unittest.TestCase):
                 raise TimeoutError("simulated")
             return page([REGIONAL, NIGHT])
         client.fetch = fetch
-        out = tools.cheapest_dates("EZE", "BOS", "2026-12-10", "2026-12-12", trip_days=7)
+        out = server.cheapest_dates("EZE", "BOS", "2026-12-10", "2026-12-12", trip_days=7)
         self.assertEqual((out["count"], out["missing_dates"]), (2, ["2026-12-11"]))
         self.fits("cheapest_dates", out)
         client.fetch = lambda url: page([])
-        out = tools.cheapest_dates("EZE", "BOS", "2026-12-10", "2026-12-12")
+        out = server.cheapest_dates("EZE", "BOS", "2026-12-10", "2026-12-12")
         self.assertIn("note", out)
         self.fits("cheapest_dates", out)
 
     def test_dates_range_fits(self):
         client.fetch = lambda url: page([REGIONAL, NIGHT])
-        out = tools.cheapest_dates("EZE", "BOS", "2026-12-10", "2026-12-12", trip_days=7, max_trip_days=9)
+        out = server.cheapest_dates("EZE", "BOS", "2026-12-10", "2026-12-12", trip_days=7, max_trip_days=9)
         self.assertEqual(sorted(r["same_price_stays"] for r in out["dates"]), [[8, 9]] * 3)
         self.fits("cheapest_dates", out)
         self.assertIn("dates[].same_price_stays", dict(fields(self.schemas["cheapest_dates"])))
@@ -119,16 +122,16 @@ class OutputSchema(unittest.TestCase):
         with mock.patch.object(metasearch, "_session", lambda: session), mock.patch.object(metasearch, "sleep", lambda s: None), \
                 mock.patch.object(metasearch, "_proxy", lambda method, path: next(replies, None)):
             metasearch._cache.clear()
-            out = tools.search_flights("EZE", "BOS", "2026-12-10")
+            out = server.search_flights("EZE", "BOS", "2026-12-10")
             self.assertEqual((out["sellers"], [r["seller"] for r in out["flights"]]), ("all", ["JetSMART", None]))
             self.fits("search_flights", out)
-            paused = tools.search_flights("EZE", "BOS", "2026-12-11")
+            paused = server.search_flights("EZE", "BOS", "2026-12-11")
             self.assertEqual((paused["sellers"], paused["all_sellers_in"]), ("some", None))
             self.fits("search_flights", paused)
             metasearch._cache.clear()
 
     def test_airports_fit(self):
-        self.fits("find_airports", tools.find_airports("Londres"))
+        self.fits("find_airports", server.find_airports("Londres"))
 
     def test_every_error_fits_every_tool(self):
         found = kinds(errors.FlightsError)
@@ -157,7 +160,7 @@ class OutputSchema(unittest.TestCase):
         partner = row([leg("BA175", "LHR", "JFK", "2026-12-10 09:35", "2026-12-10 12:35", "British Airways",
                            sold_as=("AA6936",))], 1010, 480)
         client.fetch = lambda url: page([partner])
-        out = tools.search_flights("LHR", "JFK", "2026-12-10", airlines=["AA"])
+        out = server.search_flights("LHR", "JFK", "2026-12-10", airlines=["AA"])
         self.assertEqual((out["flights"], out["codeshares"][0]["out"]["sold_as"]), ([], {"BA175": "AA6936"}))
         self.fits("search_flights", out)
         rows = self.schemas["search_flights"]["anyOf"][0]["properties"]["flights"]["items"]
@@ -173,7 +176,7 @@ class OutputSchema(unittest.TestCase):
 
     def test_a_result_that_breaks_the_schema_is_caught(self):
         client.fetch = lambda url: page([REGIONAL])
-        out = tools.search_flights("EZE", "BOS", "2026-12-10")
+        out = server.search_flights("EZE", "BOS", "2026-12-10")
         out["flights"][0]["price"] = "980"
         del out["flights"][0]["out"]["route"]
         self.assertEqual([path for path, _ in mcp.problems(out, self.schemas["search_flights"])],

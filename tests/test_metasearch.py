@@ -18,7 +18,11 @@ from unittest import mock
 
 import fake_metasearch as fake
 from fake_pages import leg, page, row
-from letsfly import __main__, client, links, metasearch, models, shared, tools
+from letsfly import links, models
+from letsfly.cli import run
+from letsfly.mcp import server
+from letsfly.sources import metasearch
+from letsfly.sources.google import client
 
 NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
 TRIP = [("EZE", "MAD", "2027-04-14"), ("MAD", "EZE", "2027-04-28")]
@@ -154,9 +158,9 @@ class Search(Base):
                 self.serve(fake.Session(result=fake.body([fake.itinerary(
                     [fake.segment([fake.flight("JA3078", "AEP", "MDZ", "2027-03-05 20:00", "2027-03-05 21:50")], 110)],
                     [("JetSMART", 82.13)], url=url)])))
-                offer, = metasearch.search([("AEP", "MDZ", "2027-03-05")], 1, "ECONOMY")[0]["offers"]
-                self.assertEqual(offer.site, site)
-                self.assertEqual(offer.link is None, site is None)
+                row, = run.meta_flights("AEP", "MDZ", "2027-03-05")["flights"]
+                link = None if site is None else metasearch.WEB + url if url.startswith("/") else url
+                self.assertEqual((row.get("site"), row.get("link")), (site, link))
 
     def test_a_link_that_cannot_be_decoded_costs_only_itself(self):
         for encoded in "%C3%A9", "a", "%2F%2F8%3D":  # not ASCII, not base64, not UTF-8
@@ -357,8 +361,8 @@ class SharedCache(Base):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.results = os.path.join(folder.name, "results")
-        for patch in (mock.patch.object(shared, "ON", True), mock.patch.object(metasearch, "RESULTS", self.results),
-                      mock.patch.object(shared, "SEARCH", os.path.join(folder.name, "search"))):
+        for patch in (mock.patch.object(metasearch, "SHARED", True), mock.patch.object(metasearch, "RESULTS", self.results),
+                      mock.patch.object(metasearch, "SEARCH", os.path.join(folder.name, "search"))):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -402,9 +406,10 @@ class SharedCache(Base):
 
     def test_shared_cache_prints_the_links_again_for_this_command_to_keep(self):
         with mock.patch.object(links, "ON", True), contextlib.redirect_stderr(io.StringIO()):
-            self.command()
+            run.meta_flights(*TRIP[0])
+        metasearch._cache.clear()
         with mock.patch.object(links, "ON", True), contextlib.redirect_stderr(io.StringIO()) as err:
-            self.command()
+            self.assertEqual(run.meta_flights(*TRIP[0])["cost"], 0)
         self.assertIn(f"LINK {links.key('https://seller.test/book')} https://seller.test/book\n", err.getvalue())
 
     def test_shared_cache_keeps_no_empty_result(self):
@@ -418,13 +423,13 @@ class SharedCache(Base):
         self.assertEqual((cost, len(result["offers"])), (1, 3))
 
     def test_shared_cache_is_off_for_a_process_of_its_own(self):
-        with mock.patch.object(shared, "ON", False):
+        with mock.patch.object(metasearch, "SHARED", False):
             self.command()
             self.assertEqual(self.command()[1], 1)
         self.assertFalse(os.path.exists(self.results))
 
     def test_shared_cache_waits_for_the_search_of_another_command(self):
-        with open(shared.SEARCH, "a") as other:
+        with open(metasearch.SEARCH, "a") as other:
             fcntl.flock(other, fcntl.LOCK_EX)
             waiting = threading.Thread(target=self.command)
             waiting.start()
@@ -473,7 +478,7 @@ class GraphQL(Base):
 
 class FlightsTool(Base):
     def run_tool(self, **arguments):
-        return tools.meta_flights(**({"origin": "EZE", "destination": "MAD", "date": "2027-04-14",
+        return run.meta_flights(**({"origin": "EZE", "destination": "MAD", "date": "2027-04-14",
                                             "return_date": "2027-04-28"} | arguments))
 
     def test_rows_go_by_price_with_one_seller_bags_fees_and_links(self):
@@ -515,6 +520,16 @@ class FlightsTool(Base):
 
     def test_a_hostile_name_that_is_missing_or_only_dirt_is_a_question_mark(self):
         self.assertEqual([metasearch.text(v) for v in (None, "", "\x1b\x00 \u202e", 0)], ["?", "?", "?", "0"])
+
+    def test_only_the_rows_shown_print_their_link(self):
+        urls = [f"https://seller.test/{n}" for n in range(4)]
+        self.serve(fake.Session(result=fake.body([fake.itinerary(
+            [fake.segment([fake.flight(f"JA30{n}0", "AEP", "MDZ", "2027-03-05 20:00", "2027-03-05 21:50")], 110)],
+            [("JetSMART", 80.0 + n)], url=url) for n, url in enumerate(urls)])))
+        with mock.patch.object(links, "ON", True), contextlib.redirect_stderr(io.StringIO()) as err:
+            rows = run.meta_flights("AEP", "MDZ", "2027-03-05", limit=1)["flights"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(re.findall(r"^LINK ([a-z2-7]{8}) ", err.getvalue(), re.M), [links.key(urls[0])])
 
     def test_a_row_with_a_link_carries_its_site_and_one_without_carries_neither(self):
         glued, operated, nonstop = self.run_tool()["flights"]
@@ -599,9 +614,9 @@ class FlightsTool(Base):
     def test_two_codes_of_one_city_are_refused_before_any_search(self):
         for origin, destination in (("BUE", "AEP"), ("EZE", "AEP"), ("NYC", "JFK"), ("JFK", "EWR")):
             with self.subTest(f"{origin}-{destination}"):
-                error = tools.meta_flights(origin, destination, "2027-04-14")["error"]
+                error = run.meta_flights(origin, destination, "2027-04-14")["error"]
                 self.assertEqual((error["type"], error["param"]), ("invalid_request", "destination"))
-        error = tools.meta_flights("EZE", "MAD", "2027-05-03", next_legs=[
+        error = run.meta_flights("EZE", "MAD", "2027-05-03", next_legs=[
             {"origin": "MAD", "destination": "MAD", "date": "2027-05-10"}])["error"]
         self.assertEqual(error["param"], "next_legs")
         self.assertEqual(self.session.calls, [])
@@ -613,7 +628,7 @@ class FlightsTool(Base):
         self.assertEqual(self.run_tool()["price_reference"], {"from": "2026-09-01", "to": "2026-11-09", "days": 3,
                                                               "latest": 1000, "low": 900, "high": 1000})
         self.serve(fake.Session(result=fake.ONE_WAY, graph={"statsLast90": [{"avg_price": 90, "created": "2026-09-01"}]}))
-        out = tools.meta_flights("AEP", "MDZ", "2027-03-05")
+        out = run.meta_flights("AEP", "MDZ", "2027-03-05")
         self.assertNotIn("price_reference", out)
         self.assertNotIn("statsLast90", self.session.calls[0][1]["query"])
 
@@ -630,7 +645,7 @@ class FlightsTool(Base):
         self.assertEqual(out["count"], 3)
 
     def test_a_city_code_and_a_multi_city_trip_go_in_the_key(self):
-        tools.meta_flights("BUE", "MAD", "2027-05-03", next_legs=[{"origin": "BCN", "destination": "BUE",
+        run.meta_flights("BUE", "MAD", "2027-05-03", next_legs=[{"origin": "BCN", "destination": "BUE",
                                                                           "date": "2027-05-17"}])
         self.assertEqual(self.searched()["s"], "BUE-MAD.3-5-2027.BCN-BUE.17-5-2027")
 
@@ -662,7 +677,7 @@ class SharedBudget(Base):
     SPEND, READ, BLOCK = ("POST", "/budget/spend"), ("GET", "/budget"), ("POST", "/budget/block")
 
     def run_tool(self, **arguments):
-        return tools.meta_flights(**({"origin": "EZE", "destination": "MAD", "date": "2027-04-14",
+        return run.meta_flights(**({"origin": "EZE", "destination": "MAD", "date": "2027-04-14",
                                             "return_date": "2027-04-28"} | arguments))
 
     def test_a_new_search_annotates_its_spend_once_and_the_budget_is_the_proxys_count(self):
@@ -875,12 +890,12 @@ class Terminal(Base):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "argv", ["flights", *argv]), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
-            self.code = __main__.main()
+            self.code = run.main()
         self.err = err.getvalue()
         return out.getvalue()
 
     def test_the_terminal_says_how_many_airports_are_left(self):
-        total = tools.find_airports("London")["total"]
+        total = server.find_airports("London")["total"]
         printed = self.terminal("airports", "London", "--limit", "2").splitlines()
         self.assertEqual([line[:3] for line in printed[:2]], ["LHR", "LGW"])
         self.assertEqual(printed[2:], [f"{total - 2} other airports: a higher --limit shows them"])
@@ -888,7 +903,7 @@ class Terminal(Base):
 
     def replied(self, tool, reply, *argv):
         """The text main prints for reply, as if tool had answered it."""
-        with mock.patch.object(tools, tool, return_value=reply):
+        with mock.patch.object(run, tool, return_value=reply):
             return self.terminal(*argv).splitlines()
 
     def test_the_terminal_says_what_a_metasearch_search_cost(self):
@@ -1084,7 +1099,7 @@ class Terminal(Base):
     def test_dates_text_stay_is_a_flag_with_one_length_or_a_range(self):
         reply = {"currency": "USD", "count": 0, "dates": [], "sellers": "all", "all_sellers_in": 0, "cost": 0}
         for stay, called in ((["--stay", "14-16"], (14, 16)), (["--stay", "14"], (14, None)), ([], (None, None))):
-            with self.subTest(stay), mock.patch.object(tools, "cheapest_dates", return_value=reply) as dates:
+            with self.subTest(stay), mock.patch.object(run, "cheapest_dates", return_value=reply) as dates:
                 self.terminal("dates", "EZE", "BOS", "2027-03-01", "2027-03-31", *stay)
                 self.assertEqual((dates.call_args.kwargs["trip_days"], dates.call_args.kwargs["max_trip_days"]), called)
         for wrong in (["14"], ["--stay", "16-14"], ["--stay", "two"]):
@@ -1098,15 +1113,15 @@ class Terminal(Base):
                            ("nov-feb", ("2027-11-01", "2028-02-29")), ("2027-03-01", None), ("abc", None),
                            ("mar-", None)):
             with self.subTest(text):
-                self.assertEqual(__main__._months(text), days)
+                self.assertEqual(run._months(text), days)
 
     MONTH = {"currency": "USD", "count": 2, "sellers": "all", "all_sellers_in": 0, "cost": 2, "dates": [
         {"date": "2027-03-02", "price": 640.0}, {"date": "2027-03-09", "price": 655.0}]}
     LATE = {"error": {"type": "google_timeout", "message": "Google did not answer", "hint": "Retry in a minute"}}
 
     def details(self, *replies, flags=(), sweep=MONTH):
-        with mock.patch.object(tools, "cheapest_dates", return_value=sweep), \
-                mock.patch.object(tools, "search_flights", side_effect=replies) as self.searches:
+        with mock.patch.object(run, "cheapest_dates", return_value=sweep), \
+                mock.patch.object(run, "search_flights", side_effect=replies) as self.searches:
             return self.terminal("dates", "EZE", "BOS", "mar", "--details", "2", *flags)
 
     def test_details_searches_the_cheapest_dates_in_turn_and_shows_them_below_the_list(self):
@@ -1116,13 +1131,14 @@ class Terminal(Base):
             {"date": "2027-03-11", "return": "2027-03-27", "price": 671.0}])
         many = dict(ONE_ROW, others=[OTHER], others_total=315)
         for days in (["mar"], ["2027-03-01", "2027-03-31"]):
-            with self.subTest(days), mock.patch.object(tools, "cheapest_dates", return_value=sweep) as dates, \
-                    mock.patch.object(tools, "search_flights", side_effect=[many, ONE_ROW]) as flights:
+            with self.subTest(days), mock.patch.object(run, "cheapest_dates", return_value=sweep) as dates, \
+                    mock.patch.object(run, "search_flights", side_effect=[many, ONE_ROW]) as flights:
                 printed = self.terminal("dates", "EZE", "BOS", *days, "--stay", "14-16", "--details", "2").splitlines()
             self.assertEqual(dates.call_args, mock.call(origin="EZE", destination="BOS", start_date="2027-03-01", limit=10,
                                                         end_date="2027-03-31", trip_days=14, max_trip_days=16))
-            self.assertEqual(flights.call_args_list, [mock.call("EZE", "BOS", "2027-03-02", "2027-03-16", limit=4),
-                                                      mock.call("EZE", "BOS", "2027-03-09", "2027-03-25", limit=4)])
+            self.assertEqual(flights.call_args_list,
+                             [mock.call("EZE", "BOS", "2027-03-02", "2027-03-16", rows=True, limit=4),
+                              mock.call("EZE", "BOS", "2027-03-09", "2027-03-25", rows=True, limit=4)])
             self.assertEqual([line[:30] for line in printed[:6]], [
                 "1  Tue 02 Mar → Tue 16 Mar  US", "2  Tue 09 Mar → Thu 25 Mar  US", "3  Thu 11 Mar → Sat 27 Mar  US", "",
                 "3 dates · USD for 1 adult", ""])
@@ -1133,8 +1149,8 @@ class Terminal(Base):
 
     def test_details_are_only_for_who_asks_and_list_as_many_dates(self):
         for flags, limit in (([], 10), (["--limit", "1", "--details", "2"], 2)):
-            with self.subTest(flags), mock.patch.object(tools, "cheapest_dates", return_value=self.MONTH) as dates, \
-                    mock.patch.object(tools, "search_flights", return_value=ONE_ROW) as flights:
+            with self.subTest(flags), mock.patch.object(run, "cheapest_dates", return_value=self.MONTH) as dates, \
+                    mock.patch.object(run, "search_flights", return_value=ONE_ROW) as flights:
                 self.terminal("dates", "EZE", "BOS", "mar", *flags)
                 self.assertEqual((dates.call_args.kwargs["limit"], flights.call_count), (limit, 2 * bool(flags)))
 
@@ -1270,7 +1286,7 @@ class Terminal(Base):
 
     def test_block_by_default_more_flights_are_one_line_and_cost_one_row(self):
         reply = dict(ONE_ROW, others=[OTHER], others_total=1)
-        with mock.patch.object(tools, "search_flights", return_value=reply) as search:
+        with mock.patch.object(run, "search_flights", return_value=reply) as search:
             printed = self.terminal("search", "EZE", "BOS", "2026-12-10").splitlines()
         # The 3 options and one line, whose price the last line quotes
         self.assertEqual(search.call_args.kwargs["limit"], 4)
@@ -1279,18 +1295,18 @@ class Terminal(Base):
         self.assertNotIn("AA900", "\n".join(printed))
 
     def test_block_limit_reaches_the_search(self):
-        with mock.patch.object(tools, "search_flights", return_value=ONE_ROW) as search:
+        with mock.patch.object(run, "search_flights", return_value=ONE_ROW) as search:
             self.terminal("search", "EZE", "BOS", "2026-12-10", "--limit", "2")
         self.assertEqual(search.call_args.kwargs["limit"], 5)
 
     def test_block_limit_reaches_the_search_past_what_the_mcp_takes(self):
-        with mock.patch.object(tools, "search_flights", return_value=ONE_ROW) as search:
+        with mock.patch.object(run, "search_flights", return_value=ONE_ROW) as search:
             self.terminal("search", "EZE", "BOS", "2026-12-10", "--limit", "18")
         self.assertEqual(search.call_args.kwargs["limit"], 21)
 
     def test_json_limit_asks_for_at_least_one_flight(self):
         for given in ("0", "-1"):
-            with self.subTest(given), mock.patch.object(tools, "search_flights", return_value=ONE_ROW) as search:
+            with self.subTest(given), mock.patch.object(run, "search_flights", return_value=ONE_ROW) as search:
                 self.terminal("search", "EZE", "BOS", "2026-12-10", "--json", "--limit", given)
             self.assertEqual(search.call_args.kwargs["limit"], 1)
 
@@ -1312,7 +1328,7 @@ class Terminal(Base):
         row = self.round_trip(price=980.0, airlines="Vueling Airlines, Ryanair, Aerolíneas Argentinas", link=link,
                               times=[self.round_trip(None, {"flights": "JA2", "depart": "2026-12-20 12:00"})], times_total=1)
         plain = self.searched(row, others=[row], others_total=9)
-        with mock.patch.multiple(__main__, STYLED=True, WIDTH=150):
+        with mock.patch.multiple("letsfly.cli.text", STYLED=True, WIDTH=150):
             wide = self.searched(row, others=[row], others_total=9)
         bold, grey = re.compile(r"\x1b\[1m(.*?)\x1b\[0m"), re.compile(r"\x1b\[2m(.*?)\x1b\[0m")
         self.assertEqual([grey.sub(r"\1", bold.sub(r"\1", line)) for line in wide], plain)
@@ -1322,7 +1338,7 @@ class Terminal(Base):
             "  out Thu 10 Dec, back Sun 20 Dec", "  ·  bags not reported", "  JA709", "  JA710",
             "  Google Flights (the link lists where to buy)", "   also back at 12:00, same fare", "  Google Flights",
             "8 other flights: a higher --limit shows them", "  ·  USD for 1 adult"])
-        with mock.patch.multiple(__main__, STYLED=True, WIDTH=80):
+        with mock.patch.multiple("letsfly.cli.text", STYLED=True, WIDTH=80):
             narrow = [grey.sub(r"\1", bold.sub(r"\1", line)) for line in self.searched(row, others=[row], others_total=9)]
         self.assertLessEqual(max(map(len, narrow)), 80)
         self.assertEqual("\n".join(narrow).count(link), 2)
@@ -1385,7 +1401,7 @@ class MetaConstraints(Base):
 
     def kept(self, **arguments):
         metasearch._cache.clear()
-        return every_flight(tools.search_flights("EZE", "MAD", "2027-04-14", "2027-04-28", **arguments))
+        return every_flight(server.search_flights("EZE", "MAD", "2027-04-14", "2027-04-28", **arguments))
 
     def test_meta_offers_meet_the_constraints(self):
         cases = (({"avoid_airlines": ["UX"]}, ["IB6800", "IB6844", "LA8023"]),
@@ -1410,11 +1426,11 @@ class MetaConstraints(Base):
 
     def test_a_multi_city_trip_meets_them_on_every_leg_and_has_no_return_arrival(self):
         later = [{"origin": "MAD", "destination": "EZE", "date": "2027-04-28"}]
-        out = tools.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, avoid_airlines=["UX"], max_hours=13)
+        out = server.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, avoid_airlines=["UX"], max_hours=13)
         self.assertEqual(every_flight(out), ["IB6800", "IB6844"])
-        error = tools.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, return_arrival_window="0-2")["error"]
+        error = server.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, return_arrival_window="0-2")["error"]
         self.assertEqual((error["type"], error["param"]), ("invalid_request", "return_arrival_window"))
-        error = tools.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, max_hours=1)["error"]
+        error = server.search_flights("EZE", "MAD", "2027-04-14", next_legs=later, max_hours=1)["error"]
         self.assertEqual((error["type"], error["message"]), ("filtered_out", "max_hours leaves no itinerary"))
 
 

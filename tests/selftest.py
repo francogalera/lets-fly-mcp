@@ -17,7 +17,7 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from letsfly.mcp import problems  # noqa: E402  stdlib only, so it runs on the host
+from letsfly.mcp.protocol import problems  # noqa: E402  stdlib only, so it runs on the host
 
 LAUNCHER = sys.argv[1]
 if sys.argv[2:] not in ([], ["--no-filters"]):

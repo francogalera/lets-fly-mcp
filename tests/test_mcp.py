@@ -6,7 +6,8 @@ import time
 import unittest
 from typing import Annotated
 
-from letsfly import errors, mcp, tools
+from letsfly import errors
+from letsfly.mcp import protocol as mcp, server
 
 @mcp.tool("test_wait")
 def wait(seconds: Annotated[float, "How long to wait"], tag: Annotated[str, mcp.Range(), "Echoed back"] = "") -> dict:
@@ -105,15 +106,15 @@ class Instructions(unittest.TestCase):
     """ChatGPT reads the first 512 characters; Codex cuts plugin servers' instructions and tool descriptions at 1,000 bytes."""
 
     def test_initialize_carries_them(self):
-        reply = converse({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, instructions=tools.INSTRUCTIONS)
-        self.assertEqual(reply[0]["result"]["instructions"], tools.INSTRUCTIONS)
+        reply = converse({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, instructions=server.INSTRUCTIONS)
+        self.assertEqual(reply[0]["result"]["instructions"], server.INSTRUCTIONS)
 
     def test_the_core_fits_in_512_characters_and_the_whole_under_1000_bytes(self):
-        core = tools.INSTRUCTIONS[:512]
+        core = server.INSTRUCTIONS[:512]
         for rule in ("Never state a price", "exactly as returned", "Fixed dates: search_flights",
                      "Flexible dates: cheapest_dates first", "No flights is an error"):
             self.assertIn(rule, core)
-        self.assertLess(len(tools.INSTRUCTIONS.encode()), 1000)
+        self.assertLess(len(server.INSTRUCTIONS.encode()), 1000)
 
     def test_an_expensive_tool_says_its_cost_last_and_a_free_one_does_not(self):
         listed = {t["name"]: t["description"]

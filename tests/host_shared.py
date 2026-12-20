@@ -45,7 +45,7 @@ def main():
         def inside(code):
             """A command of the shared container that runs code, already in."""
             started = subprocess.Popen(["docker", "exec", "-i", cores()[0], "python", "-I", "-c",
-                                        f"import time; from letsfly import shared; shared.enter(); print('in', flush=True); {code}"],
+                                        f"import time; from letsfly.cli import shared; shared.enter(); print('in', flush=True); {code}"],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             assert started.stdout.readline() == "in\n", "the container let no command in"
             return started

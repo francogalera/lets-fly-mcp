@@ -6,7 +6,9 @@ import threading
 import unittest
 
 from fake_pages import days, directions, leg, page, rejected, row
-from letsfly import audit, client, tools
+from letsfly.cli import audit
+from letsfly.mcp import server
+from letsfly.sources.google import client
 from test_decode import BACK, GLUED, NIGHT, REGIONAL
 from test_filters import OUT, RETURN, Pages, filtered, round_trip
 
@@ -26,31 +28,31 @@ class Rejected(Pages):
     def test_a_refusal_is_google_rejected_after_a_single_fetch(self):
         urls = []
         client.fetch = lambda url: urls.append(url) or rejected()
-        error = tools.search_flights("EZE", "MIA", OUT)["error"]
+        error = server.search_flights("EZE", "MIA", OUT)["error"]
         self.assertEqual((error["type"], len(urls)), ("google_rejected", 1))
 
     def test_an_internal_error_from_google_is_tried_again(self):
         answers = [rejected(13), page([NIGHT])]
         client.fetch = lambda url: answers.pop(0)
-        self.assertEqual((tools.search_flights("EZE", "JFK", OUT)["count"], answers), (1, []))
+        self.assertEqual((server.search_flights("EZE", "JFK", OUT)["count"], answers), (1, []))
 
     def test_an_internal_error_that_lasts_is_google_page_with_its_status(self):
         client.fetch = lambda url: rejected(13)
-        error = tools.search_flights("EZE", "JFK", OUT)["error"]
+        error = server.search_flights("EZE", "JFK", OUT)["error"]
         self.assertEqual((error["type"], error["message"]),
                          ("google_page", "Google answered with its own error, status 13, on 3 of 3 tries"))
 
     def test_the_message_counts_only_the_tries_that_carried_the_error(self):
         answers = [rejected(13), rejected(13), "<html>nothing</html>"]
         client.fetch = lambda url: answers.pop(0)
-        self.assertEqual(tools.search_flights("EZE", "JFK", OUT)["error"]["message"],
+        self.assertEqual(server.search_flights("EZE", "JFK", OUT)["error"]["message"],
                          "Google answered with its own error, status 13, on 2 of 3 tries")
 
     def test_a_filtered_page_that_never_loads_is_not_blamed_on_a_valid_airline(self):
         for bad in (rejected(13), "<html>nothing</html>"):
             with self.subTest(bad[:40]):
                 client.fetch = lambda url, bad=bad: bad if filtered(url) else page([REGIONAL])
-                error = tools.search_flights("EZE", "JFK", OUT, airlines=["AA"])["error"]
+                error = server.search_flights("EZE", "JFK", OUT, airlines=["AA"])["error"]
                 self.assertEqual((error["type"], "param" in error), ("google_page", False))
 
     def test_a_sweep_stops_on_google_errors_as_on_blocked_pages_and_says_no_consent(self):
@@ -61,7 +63,7 @@ class Rejected(Pages):
                 fetched.append(url)
             return rejected(13)
         client.fetch = fetch
-        error = tools.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-30")["error"]
+        error = server.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-30")["error"]
         # A date starts only while fewer than 5 are blocked, and 10 run at once: at most 4 + 10 dates of 3 tries each
         self.assertLessEqual(len(fetched), 14 * 3)
         self.assertEqual((error["type"], "skipped" in error["message"], "EU/EEA" in error["message"]),
@@ -69,7 +71,7 @@ class Rejected(Pages):
 
     def test_a_short_sweep_with_google_errors_on_every_page_is_a_page_error(self):
         client.fetch = lambda url: rejected(13)
-        self.assertEqual(tools.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]["type"], "google_page")
+        self.assertEqual(server.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]["type"], "google_page")
 
     def test_the_consent_hint_needs_a_blocked_or_stopped_sweep(self):
         def fetch(url):
@@ -77,7 +79,7 @@ class Rejected(Pages):
                 return "<html>nothing</html>"
             raise client.SearchTimeout("simulated")
         client.fetch = fetch
-        error = tools.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]
+        error = server.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]
         self.assertEqual((error["type"], "EU/EEA" in error["message"]), ("google", False))
 
 
@@ -93,30 +95,30 @@ class Horizon(Pages):
         return out["error"]["type"], out["error"]["param"], out["error"]["hint"], len(self.urls)
 
     def test_the_last_day_is_searched(self):
-        self.assertEqual(tools.search_flights("EZE", "JFK", "2027-09-26")["count"], 1)
+        self.assertEqual(server.search_flights("EZE", "JFK", "2027-09-26")["count"], 1)
 
     def test_a_date_over_in_every_time_zone_fails_without_a_page(self):
-        error = tools.search_flights("EZE", "JFK", "2026-10-30")["error"]
+        error = server.search_flights("EZE", "JFK", "2026-10-30")["error"]
         self.assertEqual((error["type"], error["param"], len(self.urls)), ("invalid_request", "date", 0))
 
     def test_a_date_past_it_fails_without_a_page(self):
-        self.assertEqual(self.error(tools.search_flights("EZE", "JFK", "2027-09-27")),
+        self.assertEqual(self.error(server.search_flights("EZE", "JFK", "2027-09-27")),
                          ("invalid_request", "date", "Search on 2027-09-26 or earlier", 0))
 
     def test_a_return_past_it_names_the_return(self):
-        self.assertEqual(self.error(tools.search_flights("EZE", "JFK", "2027-09-20", "2027-09-27"))[:2],
+        self.assertEqual(self.error(server.search_flights("EZE", "JFK", "2027-09-20", "2027-09-27"))[:2],
                          ("invalid_request", "return_date"))
 
     def test_a_range_that_crosses_it_fails_without_a_page(self):
-        self.assertEqual(self.error(tools.cheapest_dates("EZE", "JFK", "2027-09-20", "2027-09-27")),
+        self.assertEqual(self.error(server.cheapest_dates("EZE", "JFK", "2027-09-20", "2027-09-27")),
                          ("invalid_request", "end_date", "End the range on 2027-09-26 or earlier", 0))
 
     def test_a_stay_that_crosses_it_moves_the_end_back(self):
-        self.assertEqual(self.error(tools.cheapest_dates("EZE", "JFK", "2027-09-10", "2027-09-20", trip_days=7)),
+        self.assertEqual(self.error(server.cheapest_dates("EZE", "JFK", "2027-09-10", "2027-09-20", trip_days=7)),
                          ("invalid_request", "end_date", "End the range on 2027-09-19 or earlier", 0))
 
     def test_a_stay_too_long_for_the_start_asks_for_an_earlier_start_or_a_shorter_stay(self):
-        self.assertEqual(self.error(tools.cheapest_dates("EZE", "JFK", "2027-09-20", "2027-09-21", trip_days=10)),
+        self.assertEqual(self.error(server.cheapest_dates("EZE", "JFK", "2027-09-20", "2027-09-21", trip_days=10)),
                          ("invalid_request", "trip_days", "Start the range by 2027-09-16, or shorten trip_days", 0))
 
     def test_dates_range_is_checked_before_any_page(self):
@@ -127,7 +129,7 @@ class Horizon(Pages):
                 ({"trip_days": 3, "max_trip_days": 8}, ("invalid_request", "end_date", "End the range on 2027-09-18 or earlier", 0)),
                 ({"trip_days": 3, "max_trip_days": 10}, ("invalid_request", "max_trip_days", "Start the range by 2027-09-16, or shorten max_trip_days", 0))):
             start, end = ("2027-09-10", "2027-09-20") if arguments.get("max_trip_days") == 8 else ("2027-09-20", "2027-09-21")
-            out = tools.cheapest_dates("EZE", "JFK", start, end, **arguments)
+            out = server.cheapest_dates("EZE", "JFK", start, end, **arguments)
             self.assertIn("error", out, arguments)
             self.assertEqual(self.error(out), expected, arguments)
 
@@ -135,7 +137,7 @@ class Horizon(Pages):
         def down(url):
             raise TimeoutError("simulated")
         client.fetch = down
-        message = tools.cheapest_dates("EZE", "JFK", "2027-09-01", "2027-09-02", trip_days=7, max_trip_days=8)["error"]["message"]
+        message = server.cheapest_dates("EZE", "JFK", "2027-09-01", "2027-09-02", trip_days=7, max_trip_days=8)["error"]["message"]
         self.assertTrue(message.startswith("None of the 4 pages loaded"), message)
 
 
@@ -151,14 +153,14 @@ class Verifying(Pages):
 
     def test_verifying_dates_are_named_apart_in_the_note(self):
         self.marked_on("2026-12-01", "2026-12-03")
-        out = tools.google_dates("EZE", "MIA", "2026-12-01", "2026-12-03")
+        out = audit.google_dates("EZE", "MIA", "2026-12-01", "2026-12-03")
         self.assertEqual(out["missing_dates"], ["2026-12-01", "2026-12-03"])
         self.assertIn("Google did not send results for 2026-12-01 and 2026-12-03; searching those dates again usually "
                       "loads them", out.get("note", ""))
 
     def test_verifying_on_every_date_is_google_verifying_with_its_hint_and_no_consent_hint(self):
         self.marked_on("2026-12-01", "2026-12-02", "2026-12-03")
-        error = tools.google_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]
+        error = audit.google_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]
         self.assertEqual((error["type"], error["message"], error.get("hint")),
                          ("google_verifying", "None of the 3 dates loaded. Why: SearchVerifying: Google did not send "
                           "the results on 4 tries in a row", self.HINT))
@@ -167,39 +169,39 @@ class UnreadableRow(Pages):
     def test_a_row_too_short_to_read_is_skipped_and_the_others_stay(self):
         short = [[None, "a detail with two fields"], [[1]], None, None, None]
         client.fetch = lambda url: page([NIGHT, short, REGIONAL])
-        rows = tools.google_flights("EZE", "JFK", OUT)["flights"]
+        rows = audit.google_flights("EZE", "JFK", OUT)["flights"]
         self.assertEqual(sorted(r["out"]["flights"] for r in rows), ["AA900 AA4357", "AR1300 DL2100"])
 
 
 class FirstPage(Pages):
     def test_a_page_without_itineraries_is_no_flights_on_the_date(self):
         client.fetch = lambda url: page([])
-        self.assertEqual(error_of(tools.search_flights("EZE", "MIA", OUT)), ("no_flights", "date"))
+        self.assertEqual(error_of(server.search_flights("EZE", "MIA", OUT)), ("no_flights", "date"))
 
     def test_a_page_the_stops_emptied_is_filtered_out(self):
         client.fetch = lambda url: page([], price_range=RANGE)
-        self.assertEqual(error_of(tools.search_flights("EZE", "NRT", OUT, max_stops="NON_STOP")),
+        self.assertEqual(error_of(server.search_flights("EZE", "NRT", OUT, max_stops="NON_STOP")),
                          ("filtered_out", "max_stops"))
 
     def test_rows_of_other_airlines_on_both_pages_are_filtered_out(self):
         client.fetch = lambda url: page([NIGHT, GLUED])
-        self.assertEqual(error_of(tools.search_flights("EZE", "JFK", OUT, airlines=["AA"])),
+        self.assertEqual(error_of(server.search_flights("EZE", "JFK", OUT, airlines=["AA"])),
                          ("filtered_out", "airlines"))
 
     def test_two_filters_are_both_named_and_neither_is_the_param(self):
         client.fetch = lambda url: page([]) if filtered(url) else page([NIGHT])
-        error = tools.search_flights("EZE", "JFK", OUT, airlines=["AA"], departure_window="2-3")["error"]
+        error = server.search_flights("EZE", "JFK", OUT, airlines=["AA"], departure_window="2-3")["error"]
         self.assertEqual((error["type"], "param" in error, error["message"]),
                          ("filtered_out", False, "Google has flights for this search, but none match airlines, "
                                                  "departure_window"))
 
     def test_the_unfiltered_page_failing_fails_the_search(self):
         client.fetch = lambda url: page([]) if filtered(url) else timeout()
-        self.assertEqual(error_of(tools.search_flights("EZE", "JFK", OUT, airlines=["AA"]))[0], "google_timeout")
+        self.assertEqual(error_of(server.search_flights("EZE", "JFK", OUT, airlines=["AA"]))[0], "google_timeout")
 
     def test_the_hint_names_the_cabin_the_adults_and_a_date_over_at_the_origin(self):
         client.fetch = lambda url: page([])
-        hint = tools.search_flights("EZE", "MIA", "2026-10-31", cabin="BUSINESS", adults=3)["error"]["hint"]
+        hint = server.search_flights("EZE", "MIA", "2026-10-31", cabin="BUSINESS", adults=3)["error"]["hint"]
         self.assertEqual(hint, "Try nearby dates with cheapest_dates, or nearby airports, or another cabin, or fewer "
                                "adults: the seats may be sold out. The date may already be over at the origin")
 
@@ -216,7 +218,7 @@ class RoundTrip(Pages):
                 return page([])
             return out() if days(url) == {dates[0]} else back()
         client.fetch = fetch
-        return tools.search_flights("EZE", "JFK", *dates)
+        return server.search_flights("EZE", "JFK", *dates)
 
     def test_no_outbound_is_no_flights(self):
         out = self.search(lambda: page([]), lambda: page([BACK]))
@@ -256,42 +258,42 @@ def failing_first_return(then):
 class ConstraintsLeaveNothing(Pages):
     def test_a_constraint_that_leaves_nothing_is_named(self):
         client.fetch = lambda url: page([GLUED])
-        self.assertEqual(error_of(tools.search_flights("EZE", "BOS", OUT, single_ticket=True)),
+        self.assertEqual(error_of(server.search_flights("EZE", "BOS", OUT, single_ticket=True)),
                          ("filtered_out", "single_ticket"))
         client.fetch = lambda url: page([NIGHT])
-        self.assertEqual(error_of(tools.search_flights("EZE", "BOS", OUT, max_hours=1)), ("filtered_out", "max_hours"))
+        self.assertEqual(error_of(server.search_flights("EZE", "BOS", OUT, max_hours=1)), ("filtered_out", "max_hours"))
         client.fetch = round_trip([REGIONAL], [BACK])
-        self.assertEqual(error_of(tools.search_flights("EZE", "BOS", OUT, RETURN, return_arrival_window="1-2")),
+        self.assertEqual(error_of(server.search_flights("EZE", "BOS", OUT, RETURN, return_arrival_window="1-2")),
                          ("filtered_out", "return_arrival_window"))
         client.fetch = round_trip([REGIONAL], [BACK])
-        self.assertEqual(error_of(tools.search_flights("EZE", "BOS", OUT, RETURN, avoid_airlines=["AA"])),
+        self.assertEqual(error_of(server.search_flights("EZE", "BOS", OUT, RETURN, avoid_airlines=["AA"])),
                          ("filtered_out", "avoid_airlines"))
 
 
 class Returns(Pages):
     def test_no_return_on_any_page_is_no_return_flights(self):
         client.fetch = round_trip([NIGHT, REGIONAL], [])
-        self.assertEqual(error_of(tools.search_flights("EZE", "JFK", OUT, RETURN)), ("no_return_flights", "return_date"))
+        self.assertEqual(error_of(server.search_flights("EZE", "JFK", OUT, RETURN)), ("no_return_flights", "return_date"))
 
     def test_returns_the_return_window_emptied_are_filtered_out(self):
         client.fetch = lambda url: page([], price_range=RANGE) if 4 in directions(url)[0] else page([NIGHT, REGIONAL])
-        self.assertEqual(error_of(tools.search_flights("EZE", "JFK", OUT, RETURN, return_window="1-2")),
+        self.assertEqual(error_of(server.search_flights("EZE", "JFK", OUT, RETURN, return_window="1-2")),
                          ("filtered_out", "return_window"))
 
     def test_a_failed_return_page_with_the_rest_empty_fails_the_search(self):
         client.fetch = failing_first_return(page([]))
-        self.assertEqual(error_of(tools.search_flights("EZE", "JFK", OUT, RETURN))[0], "google_timeout")
+        self.assertEqual(error_of(server.search_flights("EZE", "JFK", OUT, RETURN))[0], "google_timeout")
 
     def test_google_flights_lists_every_row_up_to_limit_for_the_audit(self):
         client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED])
-        out = tools.google_flights("EZE", "BOS", OUT, limit=20)
+        out = audit.google_flights("EZE", "BOS", OUT, limit=20)
         self.assertEqual(sorted(r["out"]["flights"] for r in out["flights"]),
                          ["AA900 AA4357", "AR1300 DL2100", "JA709 LA2502"])
-        self.assertEqual([r["price"] for r in tools.google_flights("EZE", "BOS", OUT, limit=2)["flights"]], [720, 845])
+        self.assertEqual([r["price"] for r in audit.google_flights("EZE", "BOS", OUT, limit=2)["flights"]], [720, 845])
 
     def test_the_lost_return_note_stays_when_other_returns_came(self):
         client.fetch = failing_first_return(page([BACK]))
-        out = tools.google_flights("EZE", "JFK", OUT, RETURN)
+        out = audit.google_flights("EZE", "JFK", OUT, RETURN)
         self.assertEqual((out["count"], out["note"]),
                          (1, "The return page failed to load for 1 of the outbounds, so their round trips are missing"))
 

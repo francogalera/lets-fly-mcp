@@ -5,7 +5,12 @@ import re
 import unittest
 from datetime import date, timedelta
 
-from letsfly import cli
+from fake_pages import leg, page, row
+from test_decode import NOW
+
+from letsfly import models, search, tools
+from letsfly.cli import args as cli
+from letsfly.sources.google import client
 
 # The 16 commands of the launcher, by hand: one it runs and the help does not know would never run
 COMMANDS = ("search", "dates", "airports", "meta", "audit", "mcp", "links", "update", "rollback", "uninstall", "stop",
@@ -175,3 +180,25 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Rows(unittest.TestCase):
+    """The terminal lines other flights up in columns, so it asks for them as rows; the agent gets one line each."""
+
+    def setUp(self):
+        self.real = client.fetch, client.sleep, models.now
+        client.sleep, models.now = lambda seconds: None, lambda: NOW
+        client.fetch = lambda url: page([row([leg(f"AR{1300 + n}", "AEP", "MDZ", f"2026-12-10 {8 + n:02d}:00",
+                                                  f"2026-12-10 {9 + n:02d}:50", "Aerolíneas")], 100 + n, 110)
+                                         for n in range(6)])
+
+    def tearDown(self):
+        client.fetch, client.sleep, models.now = self.real
+
+    def test_tools_has_no_rows_switch(self):
+        found = search.flights(search.FlightRequest(origin="AEP", destination="MDZ", date="2026-12-10", currency="EUR"))
+        lines, rows = tools.flights(found, 5), tools.flights(found, 5, rows=True)
+        self.assertFalse(hasattr(tools, "ROWS"))
+        self.assertEqual([line.split(" | ")[0] for line in lines["others"]], ["101.00", "102.00", "103.00", "104.00"])
+        self.assertEqual([type(r).__name__ for r in rows["others"]], ["dict"] * 4)
+        self.assertEqual([r["price"] for r in rows["others"]], [101.0, 102.0, 103.0, 104.0])

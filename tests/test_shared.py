@@ -8,12 +8,12 @@ import tempfile
 import time
 import unittest
 
-KEEP = "from letsfly import shared; shared.keep({idle}, {path!r}, 0.02, {lease})"
-DONE = ("import time; from letsfly import progress, shared; progress.ON = True; shared.enter({path!r}); progress.step('1 of 2'); "
+KEEP = "from letsfly.cli import shared; shared.keep({idle}, {path!r}, 0.02, {lease})"
+DONE = ("import time; from letsfly.cli import progress, shared; progress.ON = True; shared.enter({path!r}); progress.step('1 of 2'); "
         "start = time.monotonic(); progress.done(); print(time.monotonic() - start)")
-TURNS = ("import time; from letsfly import progress; progress.ON, progress.PATIENCE = True, 0; progress.step('1 of 2'); "
+TURNS = ("import time; from letsfly.cli import progress; progress.ON, progress.PATIENCE = True, 0; progress.step('1 of 2'); "
          "time.sleep(0.7); progress.step('2 of 2'); time.sleep(0.2); progress.done(); time.sleep(0.3)")
-COMMAND = "import time; from letsfly import shared; shared.enter({path!r}); print('in', flush=True); time.sleep({for_s})"
+COMMAND = "import time; from letsfly.cli import shared; shared.enter({path!r}); print('in', flush=True); time.sleep({for_s})"
 
 
 class Shared(unittest.TestCase):
