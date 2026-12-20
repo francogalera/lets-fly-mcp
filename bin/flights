@@ -27,13 +27,13 @@ if [ "${1:-}" = --version ]; then
   esac
   exit
 fi
-# Help and mistyped commands end here, before Docker: 10 is cli.py's GO_ON. _shared and _isolation are this script's own
+# Help and mistyped commands end here, before Docker: 10 is args.py's GO_ON. _shared and _isolation are this script's own
 # (open_shared, install_clients.py)
 case "${1:-}" in
   _shared | _isolation) ;;
   *)
     rc=0
-    python3 -I "$HERE/src/letsfly/cli.py" "$@" || rc=$?
+    python3 -I "$HERE/src/letsfly/cli/args.py" "$@" || rc=$?
     [ "$rc" = 10 ] || exit "$rc"
     ;;
 esac
@@ -315,9 +315,9 @@ docker network create "${LABELS[@]}" "$SESSION-out" >/dev/null
 # this script (on_signal). The MCP needs its stdin, passed through fd 3
 if [ "$1" = mcp ]; then
   exec 3<&0
-  run_core mcp python -I -m letsfly.tools <&3 &
+  run_core mcp python -I -m letsfly.mcp.server <&3 &
 else
-  run_core shared python -I -m letsfly.shared "$IDLE" >/dev/null &
+  run_core shared python -I -m letsfly.cli.shared "$IDLE" >/dev/null &
 fi
 child=$!
 trap on_signal TERM INT HUP

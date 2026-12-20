@@ -1,30 +1,17 @@
-"""The flights MCP tools and the shape of each answer. Nothing here may print: stdout belongs to the protocol."""
+"""The shape of every answer the MCP server and the terminal give: schemas, rows, lines and short links. Nothing here
+may print: stdout belongs to the protocol."""
 from typing import Annotated, Literal, NotRequired, TypedDict
 
-from letsfly import airports, errors, fares, links, metasearch, models, params, search
-from letsfly.models import ParseError, ValidationError
-from letsfly.mcp import Range, replies, serve, tool
-from letsfly.tfs import booking_link
-
-# ChatGPT reads the first 512 characters and Codex 1,000 bytes, so the core goes first
-INSTRUCTIONS = (
-    "Never state a price, time, airline or link that is not in a tool result of this session. Copy each link "
-    "exactly as returned: never build, edit, shorten or join links. Fixed dates: search_flights on them. Flexible "
-    "dates: cheapest_dates first, then search_flights on the best dates. No flights is an error that says why. A "
-    "tool error carries a hint: follow it and retry.\n"
-    "Use only airport codes find_airports returned or a flight tool accepted. Answer in the language of the request, "
-    "cheapest option first (a nonstop or single ticket up to 10% dearer may lead, saying why), with its price, bags, "
-    "route, times, where to buy and link.\n"
-    "Each search asks every seller live: search_flights can take 30 s, cheapest_dates a minute. sellers some: say in "
-    "one line that some sellers are missing."
-)
+from letsfly import errors, links, search
+from letsfly.mcp.protocol import Range
+from letsfly.sources import google, metasearch
 
 Airports = Annotated[str, "IATA code, or several separated by commas (EZE,AEP)"]
 Day = Annotated[str, "Date YYYY-MM-DD, up to 329 days ahead"]
 Stops = Literal["ANY", "NON_STOP", "ONE_STOP", "TWO_PLUS_STOPS"]
 Currency = Annotated[str, "Currency of every price"]
-CurrencyCode = Annotated[str, f"ISO 4217 code of every price; Google Flights prices in these {len(params.CURRENCIES)}: "
-                              f"{' '.join(sorted(params.CURRENCIES))}"]
+CurrencyCode = Annotated[str, f"ISO 4217 code of every price; Google Flights prices in these {len(search.CURRENCIES)}: "
+                              f"{' '.join(sorted(search.CURRENCIES))}"]
 Link = Annotated[str, f"Short local link ({links.BASE}/<id>) that opens the real page"]
 CODESHARE_ROWS = 3
 GOOGLE = "google.com"
@@ -57,9 +44,6 @@ Fee = Annotated[float | Literal["included"], "included in the fare, or the fee t
 Adds = Literal["nonstop", "single_ticket", "carry_on", "checked_bag", "other_airport"]
 
 TIMES = 2
-# The terminal lines other times and itineraries up in columns, so it takes them as rows; the agent's reply keeps
-# one line each
-ROWS = False
 
 
 class Flight(TypedDict):
@@ -140,7 +124,6 @@ class AirportsResult(TypedDict):
 
 
 Code = Annotated[str, "One IATA airport code, or a city code the metasearch opens into its airports (BUE: EZE and AEP)"]
-MAX_LEGS = 6  # as the web builds
 SUMMARY_AIRLINES = 5
 
 
@@ -257,13 +240,13 @@ def _route(legs):
 
 def _direction(itinerary, shared_with=frozenset()):
     legs = itinerary.legs
-    operated = {fares.flight_code(leg): leg.operator for leg in legs
+    operated = {search.flight_code(leg): leg.operator for leg in legs
                 if leg.operator and not leg.operator.lower().startswith(leg.airline_name.lower())}
-    sold_as = {fares.flight_code(leg): " ".join(leg.sold_as[code] for code in sorted(shared_with & leg.sold_as.keys()))
+    sold_as = {search.flight_code(leg): " ".join(leg.sold_as[code] for code in sorted(shared_with & leg.sold_as.keys()))
                for leg in legs if leg.airline not in shared_with and shared_with & leg.sold_as.keys()}
     return {
         "route": _route(legs),
-        "flights": " ".join(fares.flight_code(leg) for leg in legs),
+        "flights": " ".join(search.flight_code(leg) for leg in legs),
         "depart": legs[0].departs.strftime("%Y-%m-%d %H:%M"),
         "arrive": legs[-1].arrives.strftime("%Y-%m-%d %H:%M"),
         "hours": round(itinerary.minutes / 60, 1),
@@ -275,7 +258,7 @@ def _direction(itinerary, shared_with=frozenset()):
 
 def _google_row(trip, query, currency, link, shared_with=frozenset()):
     outbound, back = trip if isinstance(trip, tuple) else (trip, None)
-    fare = fares.priced(trip)
+    fare = search.priced(trip)
     names = [leg.airline_name for direction in (outbound, back) if direction for leg in direction.legs]
     row = {"price": fare.price, "airlines": ", ".join(dict.fromkeys(names)),
            "bags": {"carry_on": fare.carry_on, "checked": fare.checked}, "out": _direction(outbound, shared_with),
@@ -289,121 +272,45 @@ def _google_row(trip, query, currency, link, shared_with=frozenset()):
     if outbound.self_transfer or (back and back.self_transfer):
         row["self_transfer"] = True
     if link:
-        row["link"] = links.short(booking_link([outbound, back] if back else [outbound], query.seat, query.adults,
-                                               currency))
+        itineraries = [outbound, back] if back else [outbound]
+        row["link"] = links.short(google.booking_link(itineraries, query.seat, query.adults, currency))
     return row
 
 
 def _flight_rows(trips, query, currency, limit, shared_with=frozenset()):
-    trips = fares.varied(sorted(trips, key=lambda f: fares.priced(f).price or float("inf")))[:limit]
+    trips = search.varied(sorted(trips, key=lambda f: search.priced(f).price or float("inf")))[:limit]
     return [_google_row(trip, query, currency, True, shared_with) for trip in trips]
 
 
-@tool()
-def search_flights(
-    origin: Airports,
-    destination: Airports,
-    date: Day,
-    return_date: Annotated[str | None, "Return date YYYY-MM-DD; without it and without next_legs, one way"] = None,
-    next_legs: Annotated[list[NextLeg] | None, "Multi-city, priced as one trip: the legs after the first, in order, up to 6 in all; one airport or city code per side, USD"] = None,
-    max_stops: Stops = "ANY",
-    airlines: Annotated[list[str] | None, "Only these airlines, IATA codes (AR, DM); partners' flights they also sell come apart in codeshares"] = None,
-    departure_window: Annotated[str | None, "Hours the outbound may leave, for example 6-20, up to 20:59; the return is not filtered"] = None,
-    return_window: Annotated[str | None, "Hours the return may leave, for example 18-23, up to 23:59; needs return_date"] = None,
-    avoid_airlines: Annotated[list[str] | None, "Leave out every itinerary with a leg these airlines sell or fly, IATA codes"] = None,
-    arrival_window: Annotated[str | None, "Hours the outbound may arrive, local, for example 6-14, up to 14:59"] = None,
-    return_arrival_window: Annotated[str | None, "Hours the return may arrive, local; needs return_date"] = None,
-    max_hours: Annotated[float | None, "Longest each direction may take, in hours"] = None,
-    max_layover_hours: Annotated[float | None, "Longest any layover may take, in hours"] = None,
-    single_ticket: Annotated[bool, "Leave out itineraries on separate tickets"] = False,
-    adults: Annotated[int, Range(1, 9)] = 1,
-    cabin: Literal["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] = "ECONOMY",
-    currency: CurrencyCode = "USD",
-    limit: Annotated[int, Range(1, 20), "Flights in the reply: options, then lines in others, then codeshares; times do not count"] = 5,
-) -> FlightsResult:
-    """Flights on one date, or round trips with return_date, from every seller. limit counts flights: up to 3 options
-    in flights, cheapest first, each after the first adding what the cheaper ones lack (adds), other times at that fare
-    in times; then others, the cheapest of the rest, one line each (others_total: all; a higher limit lists more); then
-    codeshares. price: for all adults, on a round trip for the pair (price_estimated: the outbound's;
-    price_other_seller: maybe not the airline's, say so). null bags: not reported. self_transfer: separate tickets.
-    AEP/EZE in route and change_of_airport: the next leg leaves from another airport. overnight: touches 00:00 to 05:00.
-    operated_by: who flies a leg when not the seller. codeshares: a partner's flight the airlines also sell (number in
-    sold_as), apart; codeshares_total counts all. A constraint goes in its parameter, never in a second search.
-    price_reference: typical, low to high, in price's terms. No flights: an error that says why."""
-    constraints = (avoid_airlines, arrival_window, return_arrival_window, max_hours, max_layover_hours, single_ticket)
-    if next_legs:
-        return _multi_city(origin, destination, date, return_date, next_legs, max_stops, airlines, departure_window,
-                           return_window, adults, cabin, currency, limit, constraints)
-    return _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window, adults,
-                   cabin, currency, limit, live=True, constraints=constraints)
-
-
-@replies
-def google_flights(origin, destination, date, return_date=None, max_stops="ANY", airlines=None, departure_window=None,
-                   return_window=None, adults=1, cabin="ECONOMY", currency="USD", limit=5, avoid_airlines=None,
-                   arrival_window=None, return_arrival_window=None, max_hours=None, max_layover_hours=None,
-                   single_ticket=False):
-    """search_flights on Google alone, spending no metasearch search, every row in flights up to limit: the audit
-    checks Google's own data."""
-    return _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window,
-                   adults, cabin, currency, limit, live=False,
-                   constraints=(avoid_airlines, arrival_window, return_arrival_window, max_hours, max_layover_hours,
-                                single_ticket))
-
-
-def _search(origin, destination, date, return_date, max_stops, airlines, departure_window, return_window, adults, cabin,
-            currency, limit, live, constraints=()):
-    query = params.flight_search(origin, destination, date, return_date, max_stops, airlines, departure_window,
-                                 return_window, adults, cabin, currency, *constraints)
-    found = fares.flights(query, max_stops, cabin, live)
+def flights(found, limit, rows=False, every=False):
+    """The reply for one search's fares: the options, the other lines, the codeshares, notes and sellers. limit counts
+    the flights in that order; an option's other times come apart. rows: other times and lines as rows, which the
+    terminal lines up in columns; the agent's reply keeps one line each. every: each row in flights up to limit, for
+    the audit. A failure that left no fare raises, or comes back as an error with its cost when a search was spent."""
     if found.error:
         if found.cost:
             return errors.result(found.error) | {"cost": found.cost}
         raise found.error
-    return _reply(found, query, query.currency, limit, every=not live, avoid=query.avoid)
+    query, currency, avoid = found.query, found.currency, found.avoid
 
-
-def _multi_city(origin, destination, date, return_date, next_legs, max_stops, airlines, departure_window,
-                return_window, adults, cabin, currency, limit, constraints=()):
-    """A multi-city trip, which only the metasearch prices as one."""
-    legs = _meta_legs(origin, destination, date, return_date, next_legs)
-    codes, hours = params.airline_codes(airlines), params.departure_window(departure_window)
-    limits = models.Search([], [], [], **params.constraints(*constraints)) if constraints else None
-    if return_window:
-        raise ValidationError("The return window needs a return date", "return_window")
-    if limits and limits.return_arrive:
-        raise ValidationError("The return arrival window needs a return date", "return_arrival_window")
-    if params.parse_currency(currency) != "USD":
-        raise ValidationError("A multi-city trip prices in USD", "currency")
-    found = fares.multi_city(legs, adults, cabin, max_stops, codes, hours, limits)
-    if found.error:
-        if found.cost:
-            return errors.result(found.error) | {"cost": found.cost}
-        raise found.error
-    return _reply(found, None, "USD", limit, avoid=limits.avoid if limits else frozenset())
-
-
-def _reply(found, query, currency, limit, every=False, avoid=frozenset()):
-    """The options, the other lines, the codeshares, notes and sellers of one search's fares. limit counts the flights
-    in that order; an option's other times come apart. every: each row in flights up to limit, for the audit."""
     def full(fare):
         return _joined_row(fare, query, currency, True)
     room = CODESHARE_ROWS
     if every:
-        rows = [full(f) for f in sorted(found.fares, key=lambda f: (f.price is None, f.price or 0))[:limit]]
-        out = {"currency": currency, "count": len(rows), "flights": rows}
+        picked = [full(f) for f in sorted(found.fares, key=lambda f: (f.price is None, f.price or 0))[:limit]]
+        out = {"currency": currency, "count": len(picked), "flights": picked}
     else:
-        picked, rest = fares.options(found.fares, min(fares.OPTIONS, limit))
-        rows = []
+        picked, rest = search.options(found.fares, min(search.OPTIONS, limit))
+        options = []
         for fare, adds, times in picked:
             row = full(fare) | ({"adds": adds} if adds else {})
-            rows.append(row | ({"times": [full(t) if ROWS else _time(full(t)) for t in times[:TIMES]],
-                                "times_total": len(times)}
-                               if times else {}))
-        lines = rest[:limit - len(rows)]
-        room = min(room, limit - len(rows) - len(lines))
-        out = {"currency": currency, "count": len(rows), "flights": rows,
-               "others": [full(f) if ROWS else _line(full(f)) for f in lines], "others_total": len(rest)}
+            options.append(row | ({"times": [full(t) if rows else _time(full(t)) for t in times[:TIMES]],
+                                   "times_total": len(times)}
+                                  if times else {}))
+        lines = rest[:limit - len(options)]
+        room = min(room, limit - len(options) - len(lines))
+        out = {"currency": currency, "count": len(options), "flights": options,
+               "others": [full(f) if rows else _line(full(f)) for f in lines], "others_total": len(rest)}
     if found.matrix:
         out["by_airline"] = _by_airline(found.matrix, avoid)
     if found.shared:
@@ -457,54 +364,22 @@ def _line(row):
     return " | ".join(parts + ([", ".join(notes)] if notes else []) + ([row["link"]] if "link" in row else []))
 
 
-@tool()
-def cheapest_dates(
-    origin: Airports,
-    destination: Airports,
-    start_date: Day,
-    end_date: Day,
-    trip_days: Annotated[int | None, Range(1), "Length of stay in days; without it the search is one way"] = None,
-    adults: Annotated[int, Range(1, 9)] = 1,
-    max_stops: Stops = "ANY",
-    currency: CurrencyCode = "USD",
-    limit: Annotated[int, Range(1, 60)] = 10,
-    max_trip_days: Annotated[int | None, Range(1), "Longest stay: every stay from trip_days to it, 8 at most"] = None,
-) -> DatesResult:
-    """Lowest price per departure date, cheapest first, 93 dates at most: a sweep of every date, with its best dates
-    searched live on every seller (seller, site and link: a live fare that beat the sweep). price: for all adults,
-    for the round trip with trip_days. With max_trip_days, each date at its cheapest stay, return says which.
-    missing_dates: a page failed, so they are unknown, not empty."""
-    return _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live=True,
-                  max_trip_days=max_trip_days)
-
-
-@replies
-def google_dates(origin, destination, start_date, end_date, trip_days=None, adults=1, max_stops="ANY", currency="USD",
-                 limit=10):
-    """cheapest_dates on Google alone, spending no metasearch search: the audit checks Google's own data."""
-    return _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live=False)
-
-
 def _and(items):
     """a, b and c."""
     return " and ".join([", ".join(items[:-1]), items[-1]] if len(items) > 1 else items)
 
 
-def _dates(origin, destination, start_date, end_date, trip_days, adults, max_stops, currency, limit, live,
-           max_trip_days=None):
-    query, days, stays = params.date_search(origin, destination, start_date, end_date, trip_days, adults, max_stops,
-                                            currency, max_trip_days)
-    found = fares.dates(query, days, stays, adults, max_stops, live)
-    rows = {day: {"date": day, **({"return": back} if back else {}), "price": price} | (
-        {"same_price_stays": found.ties[day]} if day in found.ties else {}) for day, back, price in found.sweep}
-    for (day, back), offer in found.lowest.items():
-        if offer.price < rows[day]["price"]:
-            rows[day].pop("same_price_stays", None)
-            rows[day] |= ({"return": back} if back else {}) | {
-                "price": offer.price, "seller": offer.sellers[0][0], "site": offer.site} | (
-                {"link": offer.link} if offer.link else {})
-    rows = sorted(rows.values(), key=lambda r: r["price"])[:limit]
-    out = {"currency": query.currency, "count": len(rows), "dates": rows}
+def dates(found, limit):
+    """The reply for one sweep: the cheapest dates up to limit, the dates it could not read, notes and sellers."""
+    rows = []
+    for day, back, price, ties, offer in found.winners[:limit]:
+        row = {"date": day, **({"return": back} if back else {}), "price": price}
+        row |= {"same_price_stays": ties} if ties else {}
+        if offer:
+            link, site = _seller_link(offer)
+            row |= {"seller": offer.sellers[0][0], "site": site} | ({"link": link} if link else {})
+        rows.append(row)
+    out = {"currency": found.currency, "count": len(rows), "dates": rows}
     notes = []
     if found.missing:
         out["missing_dates"] = found.missing
@@ -524,99 +399,28 @@ def _dates(origin, destination, start_date, end_date, trip_days, adults, max_sto
                   "cost": found.cost}
 
 
-@replies
-def meta_flights(
-    origin: Code,
-    destination: Code,
-    date: Day,
-    return_date: Annotated[str | None, "Return date YYYY-MM-DD; without it and without next_legs, one way"] = None,
-    next_legs: Annotated[list[NextLeg] | None, "Multi-city: the legs after the first, in order, up to 6 in all"] = None,
-    max_stops: Stops = "ANY",
-    airlines: Annotated[list[str] | None, "Only itineraries flown by these airlines, IATA codes"] = None,
-    departure_window: Annotated[str | None, "Hours the first leg may leave, for example 6-20"] = None,
-    return_window: Annotated[str | None, "Hours the return may leave, for example 18-23; needs return_date"] = None,
-    adults: Annotated[int, Range(1, 9)] = 1,
-    cabin: Literal["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] = "ECONOMY",
-    currency: Literal["USD"] = "USD",
-    limit: Annotated[int, Range(1, 20)] = 5,
-) -> MetaFlightsResult | MetaFailure:
-    """Live fares of every seller (agencies and airlines) for one trip: one way, round trip, or multi-city with
-    next_legs. price: total for all adults at the cheapest seller, whose site the link books (it may show
-    the price per person). bags 1 included, 0 not, null unknown; bag_fee, changes, refunds: included or
-    the fee, missing when unknown. self_transfer: separate tickets. summary: lowest per airline and stops, and the
-    index in flights of the cheapest nonstop, single ticket, with carry-on, with checked bag, and the fastest.
-    price_reference, some economy round trips: 90-day daily average per adult. Filters apply to the whole result:
-    never search again to filter or sort. metasearch_blocked: go on with search_flights. An error after a new
-    search started carries cost and budget too."""
-    legs = _meta_legs(origin, destination, date, return_date, next_legs)
-    codes = params.airline_codes(airlines)
-    hours, back_hours = params.departure_window(departure_window), params.departure_window(return_window, "return_window")
-    if back_hours and not return_date:
-        raise ValidationError("The return window needs a return date", "return_window")
+def metasearch_flights(found, currency, limit):
+    """The reply for one trip on the metasearch alone, with the cost and the budget even when it failed after a search
+    was spent."""
+    if found.error:
+        return errors.result(found.error) | {"cost": 1, "budget": found.budget}
     try:
-        result, cost = metasearch.search(legs, adults, cabin, round_trip=bool(return_date))
-        out = _meta_answer(result, cost, legs, (max_stops, codes, hours, back_hours), cabin, currency, limit)
+        rows, summary = _meta_rows(found.offers, limit)
+        out = {"currency": currency, "count": len(rows), "flights": rows,
+               "summary": {"by_airline": _by_airline(found.matrix), **summary}}
+        if not found.complete:
+            out["note"] = "Some sellers had not answered after 30 s"
+        if found.cabin == "ECONOMY" and (reference := _meta_reference(found.history)):
+            out["price_reference"] = reference
     except Exception as e:  # noqa: BLE001 - a spent search must reach the budget whatever failed after it
-        if not metasearch.spent():
+        if not found.cost:
             raise
-        return errors.result(e) | {"cost": 1, "budget": metasearch.budget()}
-    return out | {"cost": cost, "budget": metasearch.budget()}
-
-
-def _meta_answer(result, cost, legs, filters, cabin, currency, limit):
-    """The reply for one search's result, or NoFlights or FilteredOut."""
-    max_stops, codes, hours, back_hours = filters
-    if not result["offers"]:
-        raise search.NoFlights(f"The metasearch has no flights for {metasearch.key(legs)} ({cost} search spent)", "date",
-                               "It sometimes answers empty for a few minutes: if search_flights finds flights, say "
-                               "the metasearch had none now; retrying spends 1 more search")
-    filters = {"max_stops": max_stops != "ANY", "airlines": bool(codes), "departure_window": bool(hours),
-               "return_window": bool(back_hours)}
-    kept = [o for o in result["offers"] if fares.keeps(o, max_stops, codes, hours, back_hours)]
-    if not kept:
-        named = [name for name, on in filters.items() if on]
-        raise search.FilteredOut(f"The metasearch has {len(result['offers'])} itineraries, but {', '.join(named)} leave "
-                                 "none", named[0] if len(named) == 1 else None,
-                                 "Relax them: the same search again within 15 minutes costs nothing")
-    rows, summary = _meta_rows(kept, limit)
-    out = {"currency": currency, "count": len(rows), "flights": rows,
-           "summary": {"by_airline": _by_airline(result["matrix"]), **summary}}
-    if not result["complete"]:
-        out["note"] = "Some sellers had not answered after 30 s"
-    if cabin == "ECONOMY" and (reference := _meta_reference(result["history"])):
-        out["price_reference"] = reference
-    return out
-
-
-def _meta_legs(origin, destination, date, return_date, next_legs):
-    """(origin, destination, YYYY-MM-DD) per leg, each checked as search_flights checks its dates."""
-    if return_date and next_legs:
-        raise ValidationError("A trip takes return_date or next_legs, not both", "next_legs")
-    if next_legs and len(next_legs) + 1 > MAX_LEGS:
-        raise ValidationError(f"A multi-city trip takes up to {MAX_LEGS} legs", "next_legs")
-    first = (metasearch.code(origin, "origin"), metasearch.code(destination, "destination"))
-    pairs = [(first, date, "date")]
-    if return_date:
-        pairs.append(((first[1], first[0]), return_date, "return_date"))
-    for leg in next_legs or []:
-        pairs.append(((metasearch.code(leg["origin"], "next_legs"), metasearch.code(leg["destination"], "next_legs")),
-                      leg["date"], "next_legs"))
-    for (o, d), _, param in pairs:
-        _different_cities(o, d, "destination" if param in ("date", "return_date") else param)
-    legs = [(o, d, params._segment_date(day, [o], [d], param)) for (o, d), day, param in pairs]
-    for (_, _, before), (_, _, after), (_, _, param) in zip(legs, legs[1:], pairs[1:]):
-        if after < before:
-            raise ValidationError(f"The leg on {after} comes before the one on {before}", param)
-    return legs
-
-
-def _different_cities(origin, destination, param):
-    if metasearch.same_place(origin, destination):
-        raise ValidationError(f"{origin} and {destination} are in the same city", param)
+        return errors.result(e) | {"cost": 1, "budget": found.budget}
+    return out | {"cost": found.cost, "budget": found.budget}
 
 
 def _meta_rows(offers, limit):
-    chosen, summary = fares.chosen(offers, limit)
+    chosen, summary = search.chosen(offers, limit)
     return [_meta_row(o) for o in chosen], summary
 
 
@@ -634,9 +438,17 @@ def _meta_row(offer):
         row["more"] = [_direction(d) for d in rest[1:]]
     if any(d.self_transfer for d in offer.directions):
         row["self_transfer"] = True
-    if offer.link:
-        row["link"], row["site"] = offer.link, offer.site
+    link, site = _seller_link(offer)
+    if link:
+        row["link"], row["site"] = link, site
     return row
+
+
+def _seller_link(offer):
+    """The short link to the seller's page and its site, or (None, None) when the url is not a plain https link."""
+    if not offer.link or not links.valid(links.key(offer.link), offer.link):
+        return None, None
+    return links.short(offer.link), offer.site
 
 
 def _by_airline(matrix, avoid=frozenset()):
@@ -666,20 +478,6 @@ def _meta_reference(days):
             "high": max(prices)}
 
 
-@tool()
-def find_airports(
-    query: Annotated[str, "IATA or ICAO code, city (also in Spanish: Londres), airport name, region (Florida, Bali) or "
-                          "country"],
-    limit: Annotated[int, Range(1, 20)] = 5,
-) -> AirportsResult:
-    """Airports by IATA or ICAO code, city (Spanish names too: Londres), airport name, region or country, best match
-    first: a city, country or airport name before a region, and the busiest airports first. A city with several
-    airports, by name or by IATA city code (BUE, LON), lists all of them first. total counts every match: a higher
-    limit lists more, up to 20, and past that a narrower query (a city rather than its region) finds the rest. The
-    flight tools take those airport codes, never a city code."""
-    found, total = airports.search(query, limit)
+def airports(found, total):
+    """The reply for an airport search."""
     return {"airports": found, "total": total}
-
-
-if __name__ == "__main__":
-    serve(INSTRUCTIONS)

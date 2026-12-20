@@ -1,5 +1,5 @@
 """The commands of the flights terminal: their arguments, their help and the answer to a mistyped one. bin/flights runs
-it before Docker, and letsfly.__main__ parses with it inside. Python 3.9 and the standard library: the host runs it too."""
+it before Docker, and letsfly.cli.run parses with it inside. Python 3.9 and the standard library: the host runs it too."""
 import argparse
 import difflib
 import re
@@ -46,7 +46,7 @@ def main(argv):
 
 def _announce(args):
     """The search about to run, since Docker takes a moment to start; only a terminal sees it. A range given backwards is
-    searched in order (params.date_search), which a script hears about too."""
+    searched in order (search.request.date_search), which a script hears about too."""
     if args.command not in ("search", "dates", "airports", "meta"):
         return
     named = months(args.start_date) if args.command == "dates" else None

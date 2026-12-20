@@ -25,4 +25,4 @@ LABEL org.opencontainers.image.source=https://github.com/francogalera/lets-fly-m
 COPY --from=build /app/.venv /app/.venv
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
 USER 65534:65534
-CMD ["python", "-I", "-m", "letsfly.tools"]
+CMD ["python", "-I", "-m", "letsfly.mcp.server"]
