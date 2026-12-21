@@ -359,7 +359,7 @@ def _price_day(search, day, trip_days, health):
             return _Day(day.isoformat(), failure=NO_PAYLOAD, blocked=True)
         with health.lock:
             health.loaded = True
-        prices = [itinerary.price for itinerary in decode_all(data) if _keep(itinerary, search) and itinerary.price]
+        prices = [itinerary.price for itinerary in _rows(data, search) or [] if itinerary.price]
     except Exception as e:  # noqa: BLE001 - one bad date must not sink the sweep
         return _Day(day.isoformat(), failure=f"{type(e).__name__}: {e}")
     if not prices:

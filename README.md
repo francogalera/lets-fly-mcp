@@ -96,7 +96,7 @@ Every PR runs `flights test` on GitHub Actions, and main only takes changes from
 
 ### Releases
 
-Every release is built for amd64 and arm64, and is published only after `flights test` and `flights selftest --no-filters` pass on both, with the digests of the images that passed. The filter checks test Google, not the image, so run them on your machine with `flights selftest` or `flights audit filters`.
+Every release is built for amd64 and arm64, and is published only after `flights test` passes on both, with the digests of the images that passed. `flights selftest --no-filters` runs there too, but a failure only leaves a warning, since Google may send no results to GitHub's machines.
 
 ## Credits
 

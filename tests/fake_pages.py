@@ -39,6 +39,13 @@ def page(rows, price_reference=None, price_range=None):
     return f"<script>AF_initDataCallback({{key: 'ds:1', hash: '1', data:{json.dumps(data)}, sideChannel: {{}}}});</script>"
 
 
+def home():
+    """Google's home page as it arrives live in place of the results: a ds:1 of 2 items, neither of them flights."""
+    return ("<title>Find Cheap Flights Worldwide &amp; Book Your Ticket - Google Flights</title><script>"
+            "AF_initDataCallback({key: 'ds:1', hash: '1', data:[[null,null,0,\"a\"],[[8,null,null]]], sideChannel: {}});"
+            "</script>")
+
+
 def rejected(status=3):
     """Google's own error as it arrives live, a ds:1 ErrorResponse in place of the results: status 3 refuses the
     request as invalid, 13 is an internal error that passes."""

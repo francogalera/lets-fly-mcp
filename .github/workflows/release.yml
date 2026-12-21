@@ -33,11 +33,13 @@ jobs:
           if git ls-remote --exit-code origin "refs/tags/$VERSION"; then echo "$VERSION already exists"; exit 1; fi
       - run: bin/flights build
       - run: bin/flights test
-      # Without the filter checks, which test Google; once more after a pause, since Google limits shared runner IPs
+      # Without the filter checks, which test Google; once more after a pause, since Google limits shared runner IPs.
+      # A failure here does not stop the release: the selftest is made to run on a developer's machine
       - name: flights selftest
         run: |
           bin/flights links &
-          bin/flights selftest --no-filters || { sleep 120; bin/flights selftest --no-filters; }
+          bin/flights selftest --no-filters || { sleep 120; bin/flights selftest --no-filters; } ||
+            echo "::warning::flights selftest failed on this machine: read its log, and run it on yours"
       - name: the checked images
         run: docker save $(bin/flights images) | gzip -1 > "images-${{ matrix.arch }}.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
