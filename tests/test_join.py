@@ -211,6 +211,20 @@ class Joined(Base):
         self.assertEqual((first["date"], first["return"], first["price"], first["seller"], "link" in first),
                          ("2027-03-01", "2027-03-10", 80, "JetSMART", True))
 
+    def test_dates_with_two_live_fares_on_one_date_keep_the_cheaper_with_its_return(self):
+        self.sweep_by_trip({("2027-03-01", "2027-03-08"): 100, ("2027-03-02", "2027-03-09"): 100})
+        stored = [{"outbound": "2027-03-01", "inbound": "2027-03-10", "price": 50},
+                  {"outbound": "2027-03-02", "inbound": "2027-03-11", "price": 60}]
+        # Google's return is searched first: the cheaper fare comes second on March 1 and first on March 2
+        live = {"1-3-2027.MDZ-AEP.8-3-2027": 90, "1-3-2027.MDZ-AEP.10-3-2027": 80,
+                "2-3-2027.MDZ-AEP.9-3-2027": 80, "2-3-2027.MDZ-AEP.11-3-2027": 90}
+        self.serve(ByDay({f"AEP-MDZ.{trip}": meta_one_way(price=price) for trip, price in live.items()},
+                         graph={"cheapflights": stored}))
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7, max_trip_days=9)
+        self.assertEqual(len(self.trips_searched()), 4)
+        self.assertEqual([(r["date"], r["return"], r["price"]) for r in out["dates"]],
+                         [("2027-03-01", "2027-03-10", 80), ("2027-03-02", "2027-03-09", 80)])
+
     def test_dates_confirmed_on_a_stored_stay_in_the_range_before_cheaper_stays_outside_it(self):
         self.sweep_by_trip({("2027-03-01", "2027-03-08"): 100, ("2027-03-02", "2027-03-09"): 101,
                             ("2027-03-03", "2027-03-10"): 102})
