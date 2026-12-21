@@ -34,7 +34,7 @@ METROS = {
     "SHA": ("shanghai", ["PVG", "SHA"]), "TPE": ("taipei", ["TPE", "TSA"]),
 }
 CITIES = {city: codes for city, codes in METROS.values()}
-# IATA city codes, which the search does not take; bin/airports.py keeps the same codes out of the aliases
+# IATA city codes, which the search does not take; datasets/airports.py keeps the same codes out of the aliases
 CITY_CODES = {code: city for code, (city, _) in METROS.items() if code not in AIRPORTS}
 # Spanish names of the cities searched most, to the name CITIES uses
 SPANISH = {"londres": "london", "nueva york": "new york", "san pablo": "sao paulo", "tokio": "tokyo", "roma": "rome",
