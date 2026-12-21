@@ -5,7 +5,7 @@ import io
 import threading
 import unittest
 
-from fake_pages import days, directions, leg, page, rejected, row
+from fake_pages import days, directions, home, leg, page, rejected, row
 from letsfly.cli import audit
 from letsfly.mcp import server
 from letsfly.sources.google import client
@@ -81,6 +81,32 @@ class Rejected(Pages):
         client.fetch = fetch
         error = server.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]
         self.assertEqual((error["type"], "EU/EEA" in error["message"]), ("google", False))
+
+
+class HomePage(Pages):
+    """Google answers some IPs with its home page, whose ds:1 loads but holds no results."""
+    MESSAGE = "Google sent a page without results, such as its home page, on 3 of 3 tries"
+
+    def test_a_home_page_is_tried_again(self):
+        answers = [home(), page([NIGHT])]
+        client.fetch = lambda url: answers.pop(0)
+        self.assertEqual((server.search_flights("EZE", "JFK", OUT)["count"], answers), (1, []))
+
+    def test_a_search_that_only_gets_the_home_page_says_so(self):
+        client.fetch = lambda url: home()
+        error = server.search_flights("EZE", "JFK", OUT)["error"]
+        self.assertEqual((error["type"], error["message"]), ("google_page", self.MESSAGE))
+
+    def test_a_sweep_that_only_gets_the_home_page_fails_instead_of_finding_no_fares(self):
+        client.fetch = lambda url: home()
+        error = server.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]
+        self.assertEqual((error["type"], error["message"]),
+                         ("google_page", f"None of the 3 dates loaded. Why: SearchUnreadable: {self.MESSAGE}"))
+
+    def test_a_date_that_only_gets_the_home_page_is_missing(self):
+        client.fetch = lambda url: home() if days(url) == {"2026-12-02"} else page([NIGHT])
+        out = audit.google_dates("EZE", "MIA", "2026-12-01", "2026-12-03")
+        self.assertEqual((out["count"], out["missing_dates"]), (2, ["2026-12-02"]))
 
 
 class Horizon(Pages):
@@ -171,6 +197,14 @@ class UnreadableRow(Pages):
         client.fetch = lambda url: page([NIGHT, short, REGIONAL])
         rows = audit.google_flights("EZE", "JFK", OUT)["flights"]
         self.assertEqual(sorted(r["out"]["flights"] for r in rows), ["AA900 AA4357", "AR1300 DL2100"])
+
+
+    def test_a_sweep_whose_rows_cannot_be_read_fails_instead_of_finding_no_fares(self):
+        short = [[None, "a detail with two fields"], [[1]], None, None, None]
+        client.fetch = lambda url: page([short])
+        error = server.cheapest_dates("EZE", "MIA", "2026-12-01", "2026-12-03")["error"]
+        self.assertEqual(error["type"], "google")
+        self.assertIn("None of the 1 flight rows could be read", error["message"])
 
 
 class FirstPage(Pages):

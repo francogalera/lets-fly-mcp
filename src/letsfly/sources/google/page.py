@@ -50,16 +50,23 @@ def error_status(text: str) -> int | None:
     return None
 
 
+def _without_results(data):
+    """Whether it is another page's ds:1: the one of Google's home page has 2 items, and a results page keeps its rows
+    at 2 and 3, null when there are none."""
+    return isinstance(data, list) and len(data) < 4
+
+
 def fetch_ds1(url: str):
     """Fetch url and return its ds:1 data, trying the page up to 3 times; None if it never came. Google refusing the
     request as invalid raises SearchRejected at once, since the same request gets the same answer; its other errors
-    are tried again, and raise SearchUnreadable naming their status if they last."""
-    statuses = []
+    and a page without results are tried again, and raise SearchUnreadable if they last."""
+    statuses, others = [], 0
     for attempt in range(ATTEMPTS):
         text = client.fetch(url)
         data = ds1(text)
-        if data is not None:
+        if data is not None and not _without_results(data):
             return data
+        others += data is not None
         if (status := error_status(text)) == INVALID_ARGUMENT:
             raise client.SearchRejected(REJECTED, hint="Check the dates and the airline codes: retrying the same "
                                                        "search gets the same answer")
@@ -71,4 +78,7 @@ def fetch_ds1(url: str):
         codes = ", ".join(str(status) for status in sorted(set(statuses)))
         raise client.SearchUnreadable(f"Google answered with its own error, status {codes}, on {len(statuses)} of "
                                       f"{ATTEMPTS} tries", hint="Retry in a minute")
+    if others:
+        raise client.SearchUnreadable(f"Google sent a page without results, such as its home page, on {others} of "
+                                      f"{ATTEMPTS} tries", hint="Retry in a few minutes")
     return None
