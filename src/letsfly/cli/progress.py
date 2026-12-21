@@ -5,7 +5,8 @@ import os
 import threading
 import time
 
-from letsfly import links, shared
+from letsfly import links
+from letsfly.cli import shared
 
 ON = os.environ.get("FLIGHTS_PROGRESS") == "1"
 # Seconds to wait for a terminal that is slow to answer

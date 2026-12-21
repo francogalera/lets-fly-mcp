@@ -4,7 +4,7 @@ import threading
 import time
 from urllib.parse import urlencode, urljoin, urlparse, urlsplit
 
-from letsfly import egress
+from letsfly.sources import egress
 from letsfly.errors import FlightsError
 
 RATE = 10

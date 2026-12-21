@@ -2,12 +2,14 @@
 import unittest
 from datetime import datetime, timezone
 
-from fake_pages import directions, leg, page, reference, row
-from letsfly import client, decode, models, tools
+from fake_pages import leg, page, reference, row
+from letsfly import models
+from letsfly.cli import audit
+from letsfly.mcp import server
+from letsfly.sources.google import client, decode
 
 # The tests' clock
 NOW = datetime(2026, 11, 1, 6, tzinfo=timezone.utc)
-TODAY = NOW.date()
 REGIONAL = row([leg("AA900", "EZE", "JFK", "2026-12-10 22:00", "2026-12-11 06:30", "American"),
                 leg("AA4357", "JFK", "BOS", "2026-12-11 08:15", "2026-12-11 09:40", "American",
                     "Republic Airways as American Eagle")], 980, 820, carry_on=1, checked=0)
@@ -34,7 +36,7 @@ class Decode(unittest.TestCase):
 
     def test_each_row_keeps_its_price_operator_bags_and_layovers(self):
         client.fetch = lambda url: page([REGIONAL, NIGHT, GLUED])
-        glued, night, regional = tools.google_flights("EZE", "BOS", "2026-12-10")["flights"]
+        glued, night, regional = audit.google_flights("EZE", "BOS", "2026-12-10")["flights"]
         self.assertEqual([glued["price"], night["price"], regional["price"]], [720.0, 845.0, 980.0])
 
         self.assertEqual(regional["out"]["operated_by"], {"AA4357": "Republic Airways as American Eagle"})
@@ -57,7 +59,7 @@ class Decode(unittest.TestCase):
     def test_a_round_trip_carries_the_price_of_the_pair(self):
         outbounds = iter([[REGIONAL, NIGHT, GLUED]])
         client.fetch = lambda url: page(next(outbounds, [BACK]))
-        rows = tools.google_flights("EZE", "BOS", "2026-12-10", "2026-12-20")["flights"]
+        rows = audit.google_flights("EZE", "BOS", "2026-12-10", "2026-12-20")["flights"]
         self.assertEqual([(r["out"]["flights"], r["price"]) for r in rows],
                          [("JA709 LA2502", 1530.0), ("AR1300 DL2100", 1530.0), ("AA900 AA4357", 1530.0)])
         self.assertEqual(rows[0]["back"]["route"], "BOS-EZE")
@@ -122,18 +124,18 @@ class ReferenceInResult(unittest.TestCase):
 
     def test_one_way(self):
         client.fetch = lambda url: page([GLUED], self.REFERENCE)
-        self.assertEqual(tools.search_flights("EZE", "BOS", "2026-12-10")["price_reference"], self.EXPECTED)
+        self.assertEqual(server.search_flights("EZE", "BOS", "2026-12-10")["price_reference"], self.EXPECTED)
 
     def test_a_round_trip_takes_it_from_the_first_page(self):
         outbounds = iter([page([GLUED], self.REFERENCE)])
         client.fetch = lambda url: next(outbounds, page([BACK]))
-        out = tools.search_flights("EZE", "BOS", "2026-12-10", "2026-12-20")
+        out = server.search_flights("EZE", "BOS", "2026-12-10", "2026-12-20")
         self.assertEqual(out["count"], 1)
         self.assertEqual(out["price_reference"], self.EXPECTED)
 
     def test_the_field_is_missing_when_google_does_not_give_it(self):
         client.fetch = lambda url: page([GLUED])
-        self.assertNotIn("price_reference", tools.search_flights("EZE", "BOS", "2026-12-10"))
+        self.assertNotIn("price_reference", server.search_flights("EZE", "BOS", "2026-12-10"))
 
 
 if __name__ == "__main__":

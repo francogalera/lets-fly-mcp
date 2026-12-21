@@ -9,8 +9,13 @@ from unittest import mock
 
 import fake_metasearch as fake
 from fake_pages import days, leg, page, row
-from test_decode import GLUED, NIGHT, REGIONAL
-from letsfly import client, decode, fares, links, params, progress, search, tools
+from test_decode import NIGHT, REGIONAL
+from letsfly import links
+from letsfly.cli import progress, run
+from letsfly.mcp import server
+from letsfly.search import DateRequest, choose
+from letsfly.search.request import date_search
+from letsfly.sources.google import client, decode, search
 from test_metasearch import DIRTY, Base, strings
 
 DAY = "2027-03-05"
@@ -54,7 +59,10 @@ class Joined(Base):
         client.fetch = lambda url: page(rows)
 
     def search(self, **arguments):
-        return tools.search_flights(**({"origin": "AEP", "destination": "MDZ", "date": DAY} | arguments))
+        return server.search_flights(**({"origin": "AEP", "destination": "MDZ", "date": DAY} | arguments))
+
+    def terminal_search(self, **arguments):
+        return run.search_flights(**({"origin": "AEP", "destination": "MDZ", "date": DAY} | arguments))
 
     def test_joined_the_same_flight_from_both_sources_is_one_row_at_its_lowest_fare(self):
         self.serve(fake.Session(meta_one_way()))
@@ -160,7 +168,7 @@ class Joined(Base):
                   {"outbound": "2027-04-01", "inbound": None, "dias": None, "price": 10}]
         self.serve(ByDay({f"AEP-MDZ.{int(d)}-3-2027": meta_one_way(price=p).copy() for d, p in live.items()},
                          graph={"cheapflights": stored}))
-        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-06")
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-06")
         self.assertEqual([(r["date"], r["price"], "link" in r) for r in out["dates"]],
                          [("2027-03-05", 70, True), ("2027-03-02", 90, True), ("2027-03-01", 100, False),
                           ("2027-03-03", 102, False), ("2027-03-04", 103, False), ("2027-03-06", 131, False)])
@@ -175,7 +183,7 @@ class Joined(Base):
                                              google[d[-2:]], 110) for d in sorted(days(url))[:1]])
         stored = [{"outbound": "2027-03-04", "inbound": "2027-03-09", "price": 50}]
         self.serve(ByDay({"AEP-MDZ.4-3-2027.MDZ-AEP.18-3-2027": meta_one_way(price=90)}, graph={"cheapflights": stored}))
-        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=14)
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=14)
         self.assertEqual([(r["date"], r["return"], r["price"]) for r in out["dates"]][0], ("2027-03-04", "2027-03-18", 90))
 
     def sweep_by_trip(self, prices):
@@ -195,13 +203,27 @@ class Joined(Base):
                   {"outbound": "2027-03-01", "inbound": "2027-03-10", "price": 50},
                   {"outbound": "2027-03-02", "inbound": "2027-03-09", "price": 60}]
         self.serve(ByDay({"AEP-MDZ.1-3-2027.MDZ-AEP.10-3-2027": meta_one_way(price=80)}, graph={"cheapflights": stored}))
-        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=7, max_trip_days=9)
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=7, max_trip_days=9)
         self.assertEqual(self.trips_searched(), ["AEP-MDZ.1-3-2027.MDZ-AEP.10-3-2027", "AEP-MDZ.1-3-2027.MDZ-AEP.8-3-2027",
                                            "AEP-MDZ.2-3-2027.MDZ-AEP.9-3-2027", "AEP-MDZ.3-3-2027.MDZ-AEP.10-3-2027",
                                            "AEP-MDZ.4-3-2027.MDZ-AEP.11-3-2027"])
         first = out["dates"][0]
         self.assertEqual((first["date"], first["return"], first["price"], first["seller"], "link" in first),
                          ("2027-03-01", "2027-03-10", 80, "JetSMART", True))
+
+    def test_dates_with_two_live_fares_on_one_date_keep_the_cheaper_with_its_return(self):
+        self.sweep_by_trip({("2027-03-01", "2027-03-08"): 100, ("2027-03-02", "2027-03-09"): 100})
+        stored = [{"outbound": "2027-03-01", "inbound": "2027-03-10", "price": 50},
+                  {"outbound": "2027-03-02", "inbound": "2027-03-11", "price": 60}]
+        # Google's return is searched first: the cheaper fare comes second on March 1 and first on March 2
+        live = {"1-3-2027.MDZ-AEP.8-3-2027": 90, "1-3-2027.MDZ-AEP.10-3-2027": 80,
+                "2-3-2027.MDZ-AEP.9-3-2027": 80, "2-3-2027.MDZ-AEP.11-3-2027": 90}
+        self.serve(ByDay({f"AEP-MDZ.{trip}": meta_one_way(price=price) for trip, price in live.items()},
+                         graph={"cheapflights": stored}))
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7, max_trip_days=9)
+        self.assertEqual(len(self.trips_searched()), 4)
+        self.assertEqual([(r["date"], r["return"], r["price"]) for r in out["dates"]],
+                         [("2027-03-01", "2027-03-10", 80), ("2027-03-02", "2027-03-09", 80)])
 
     def test_dates_confirmed_on_a_stored_stay_in_the_range_before_cheaper_stays_outside_it(self):
         self.sweep_by_trip({("2027-03-01", "2027-03-08"): 100, ("2027-03-02", "2027-03-09"): 101,
@@ -210,7 +232,7 @@ class Joined(Base):
                   {"outbound": "2027-03-05", "inbound": "2027-03-25", "price": 41},
                   {"outbound": "2027-03-06", "inbound": "2027-03-14", "price": 45}]
         self.serve(ByDay({}, graph={"cheapflights": stored}))
-        tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-06", trip_days=7, max_trip_days=9)
+        server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-06", trip_days=7, max_trip_days=9)
         self.assertIn("AEP-MDZ.6-3-2027.MDZ-AEP.14-3-2027", self.trips_searched())
 
     def test_dates_confirmed_on_a_stored_stay_in_the_range_once_per_date_on_a_tie(self):
@@ -218,7 +240,7 @@ class Joined(Base):
                             ("2027-03-02", "2027-03-09"): 300, ("2027-03-02", "2027-03-10"): 301,
                             ("2027-03-03", "2027-03-10"): 302, ("2027-03-03", "2027-03-11"): 310})
         self.serve(ByDay({}, graph={"cheapflights": []}))
-        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=7, max_trip_days=8)
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-04", trip_days=7, max_trip_days=8)
         self.assertEqual(self.trips_searched(), ["AEP-MDZ.1-3-2027.MDZ-AEP.8-3-2027", "AEP-MDZ.2-3-2027.MDZ-AEP.9-3-2027",
                                            "AEP-MDZ.3-3-2027.MDZ-AEP.10-3-2027"])
         self.assertEqual(out["dates"][0], {"date": "2027-03-01", "return": "2027-03-08", "price": 290,
@@ -234,7 +256,7 @@ class Joined(Base):
                              prices[(out, back)], 110)])
         client.fetch = fetch
         self.proxy_says["/budget"] = {"used_last_hour": 3, "blocked_at": "2026-11-10T11:00:00Z"}
-        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7, max_trip_days=9)
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7, max_trip_days=9)
         self.assertEqual(out["dates"], [{"date": "2027-03-02", "return": "2027-03-09", "price": 80},
                                         {"date": "2027-03-01", "return": "2027-03-09", "price": 90,
                                          "same_price_stays": [9]}])
@@ -246,7 +268,7 @@ class Joined(Base):
                 raise TimeoutError("simulated")
             return page([row([leg("AR1400", "AEP", "MDZ", f"{out} 08:00", f"{out} 09:50", "Aerolíneas")], 100, 110)])
         client.fetch = fetch
-        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03", trip_days=7, max_trip_days=8, currency="ARS")
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03", trip_days=7, max_trip_days=8, currency="ARS")
         self.assertEqual(([r["date"] for r in out["dates"]], out["missing_dates"]),
                          (["2027-03-01", "2027-03-03"], ["2027-03-02"]))
         self.assertTrue(out["note"].startswith("Some stays failed to load on 1 date. "), out["note"])
@@ -264,8 +286,12 @@ class Joined(Base):
 
     def test_steps_of_a_search(self):
         self.serve(fake.Session(meta_one_way()))
-        self.assertEqual(self.steps(self.search), [f"{DAY}: asking Google Flights, airlines and agencies",
-                                                   f"{DAY}: waiting for airlines and agencies"])
+        self.assertEqual(self.steps(self.terminal_search), [f"{DAY}: asking Google Flights, airlines and agencies",
+                                                            f"{DAY}: waiting for airlines and agencies"])
+
+    def test_the_mcp_draws_no_progress_line(self):
+        self.serve(fake.Session(meta_one_way()))
+        self.assertEqual(self.steps(self.search), [])
 
     def test_steps_of_a_search_do_not_say_that_google_answered_when_it_failed(self):
         def down(url):
@@ -273,22 +299,23 @@ class Joined(Base):
         client.fetch = down
         self.serve(fake.Session(meta_one_way()))
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse([step for step in self.steps(self.search) if "answered" in step])
+            self.assertFalse([step for step in self.steps(self.terminal_search) if "answered" in step])
 
     def test_steps_of_a_search_of_google_alone_wait_for_nobody_else(self):
-        self.assertEqual(self.steps(self.search, currency="ARS"), [f"{DAY}: asking Google Flights"])
+        self.assertEqual(self.steps(self.terminal_search, currency="ARS"), [f"{DAY}: asking Google Flights"])
 
     def test_steps_of_the_dates_count_googles_then_the_ones_searched_live(self):
         self.sweep_by_trip({})
         self.serve(ByDay({}, graph={"cheapflights": []}))
-        self.assertEqual(self.steps(tools.cheapest_dates, "AEP", "MDZ", "2027-03-01", "2027-03-02", trip_days=7),
+        self.assertEqual(self.steps(run.cheapest_dates, origin="AEP", destination="MDZ", start_date="2027-03-01",
+                                    end_date="2027-03-02", trip_days=7),
                          ["Google Flights: 0 of 2 dates", "Google Flights: 1 of 2 dates", "Google Flights: 2 of 2 dates",
                           "Airlines and agencies: date 1 of 2", "Airlines and agencies: date 2 of 2"])
 
     def test_steps_of_the_dates_with_several_stays_count_pages(self):
         self.sweep_by_trip({})
-        steps = self.steps(tools.cheapest_dates, "AEP", "MDZ", "2027-03-01", "2027-03-01", trip_days=7, max_trip_days=8,
-                           currency="ARS")
+        steps = self.steps(run.cheapest_dates, origin="AEP", destination="MDZ", start_date="2027-03-01",
+                           end_date="2027-03-01", trip_days=7, max_trip_days=8, currency="ARS")
         self.assertEqual(steps, [f"Google Flights: {n} of 2 pages" for n in (0, 1, 2)])
 
     def test_dates_sweep_every_stay_of_a_range(self):
@@ -305,7 +332,8 @@ class Joined(Base):
             return page([row([leg("AR1400", "AEP", "MDZ", f"{pair[0]} 08:00", f"{pair[0]} 09:50", "Aerolíneas")],
                              prices[pair], 110)])
         client.fetch = fetch
-        query, sweep_days, stays = params.date_search("AEP", "MDZ", "2027-03-01", "2027-03-03", 7, 1, "ANY", "USD", 8)
+        query, sweep_days, stays = date_search(DateRequest(origin="AEP", destination="MDZ", start_date="2027-03-01",
+                                                               end_date="2027-03-03", trip_days=7, max_trip_days=8))
         rows, missing, partial, _ = search.dates(query, sweep_days, stays)
         self.assertEqual(sorted(asked), sorted(prices))
         self.assertEqual(sorted(rows), [("2027-03-01", "2027-03-08", 100), ("2027-03-01", "2027-03-09", 95),
@@ -370,12 +398,12 @@ class Joined(Base):
         client.fetch = lambda url: page([row([leg("AR1400", "AEP", "MDZ", f"{d} 08:00", f"{d} 09:50", "Aerolíneas")],
                                              100, 110) for d in days(url)])
         self.proxy_says["/budget"] = {"used_last_hour": 3, "blocked_at": "2026-11-10T11:00:00Z"}
-        blocked = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02")
+        blocked = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02")
         self.assertEqual((blocked["sellers"], blocked["all_sellers_in"]), ("some", None))
         self.assertIn("for hours", blocked.get("note", ""))
         self.proxy_says.clear()
         self.serve(fake.Session(override={"/flights/pull/": fake.Response(status=500, text="")}))
-        failed = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
+        failed = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
         self.assertEqual((failed["sellers"], failed["all_sellers_in"], failed["cost"]), ("some", None, 1))
         self.assertIn("did not answer", failed.get("note", ""))
 
@@ -388,7 +416,7 @@ class Joined(Base):
                          for d in days(url)])
         client.fetch = fetch
         self.proxy_says["/budget"] = {"used_last_hour": 3, "blocked_at": "2026-11-10T11:00:00Z"}
-        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
         self.assertEqual(out["missing_dates"], ["2027-03-02"])
         self.assertIn("for hours", out.get("note", ""))
 
@@ -423,7 +451,7 @@ class Joined(Base):
     def test_google_only_an_empty_sweep_says_no_seller_was_searched_live(self):
         client.fetch = lambda url: page([])
         self.serve(fake.Session(meta_one_way()))
-        out = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02")
+        out = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-02")
         self.assertNotIn("/flights/search", self.paths())
         self.assertEqual(out.get("note"), "Every page loaded and none had fares for these dates, so no seller was "
                                           "searched live: search_flights on a date asks every seller")
@@ -432,14 +460,14 @@ class Joined(Base):
                 raise TimeoutError("simulated")
             return page([])
         client.fetch = one_fails
-        failed = tools.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
+        failed = server.cheapest_dates("AEP", "MDZ", "2027-03-01", "2027-03-03")
         self.assertEqual((failed["missing_dates"], failed.get("note")), (["2027-03-01"], None))
 
 
 def fare(legs, price, carry_on=0, checked=0, self_transfer=False):
     """One joined fare of Google's, one Itinerary per direction: legs is a list of leg lists."""
     trips = [decode.itinerary(row(direction, price, 120, carry_on, checked, self_transfer)) for direction in legs]
-    return fares.Fare(trips, price, carry_on, checked, trip=trips[0] if len(trips) == 1 else tuple(trips))
+    return choose.Fare(trips, price, carry_on, checked, trip=trips[0] if len(trips) == 1 else tuple(trips))
 
 
 def via(code, origin, destination, departs):
@@ -468,7 +496,7 @@ class Lines(Base):
         cheapest = row([leg("AA1", "EZE", "BOS", "2026-12-10 06:00", "2026-12-10 16:00", "American")], 700, 600, carry_on=1)
         client.fetch = lambda url: page([REGIONAL, NIGHT, cheapest])
         self.serve(fake.Session(fake.EMPTY))
-        out = tools.search_flights("EZE", "BOS", "2026-12-10")
+        out = server.search_flights("EZE", "BOS", "2026-12-10")
         self.assertEqual([" | ".join(line.split(" | ")[:-1]) for line in out["others"]], [
             "845.00 | Aerolíneas Argentinas, Delta | google.com | bags 1/? | EZE-JFK/LGA-BOS AR1300 DL2100 "
             "2026-12-10 19:40 > 2026-12-11 08:20 14.7 h, layovers JFK 170 min overnight airport change",
@@ -481,7 +509,7 @@ class Lines(Base):
                 for n in range(7)]
         client.fetch = lambda url: page(same)
         self.serve(fake.Session(fake.EMPTY))
-        option, = tools.search_flights("EZE", "BOS", "2026-12-10")["flights"]
+        option, = server.search_flights("EZE", "BOS", "2026-12-10")["flights"]
         self.assertEqual((len(option["times"]), option["times_total"]), (2, 6))
         self.assertTrue(option["times"][0].startswith("2026-12-10 01:00 > 2026-12-10 11:00 AA1 10.0 h | http"))
 
@@ -492,14 +520,14 @@ class Lines(Base):
                        840 if connect == "17:00" else 900)
         client.fetch = lambda url: page([via_mia(10, "17:00"), via_mia(20, "18:00")])
         self.serve(fake.Session(fake.EMPTY))
-        option, = tools.search_flights("EZE", "BOS", "2026-12-10")["flights"]
+        option, = server.search_flights("EZE", "BOS", "2026-12-10")["flights"]
         self.assertEqual(option["times"][0].split(" | ")[0],
                          "2026-12-10 06:00 > 2026-12-10 20:00 AA20 AA21 15.0 h, layovers MIA 240 min")
 
     def test_by_airline_leaves_out_the_avoided_airlines(self):
         client.fetch = lambda url: page([])
         self.serve(fake.Session(fake.ROUND_TRIP))
-        out = tools.search_flights("EZE", "MAD", "2027-04-14", "2027-04-28", avoid_airlines=["UX"])
+        out = server.search_flights("EZE", "MAD", "2027-04-14", "2027-04-28", avoid_airlines=["UX"])
         self.assertEqual([a["airline"] for a in out["by_airline"]], ["Iberia"])
 
 
@@ -558,7 +586,7 @@ class Options(unittest.TestCase):
     an option's fare travel with it, and every other itinerary goes to the rest."""
 
     def picked(self, found):
-        options, rest = fares.options(found)
+        options, rest = choose.options(found)
         return [(o.directions[0].legs[0].flight_number, adds, [t.directions[0].legs[0].flight_number for t in times])
                 for o, adds, times in options], [f.directions[0].legs[0].flight_number for f in rest]
 

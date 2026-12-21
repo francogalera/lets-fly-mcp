@@ -66,7 +66,7 @@ def session_file(root, name, now=None):
 
 def record(lines, path, passthrough, index=None, diagnostics=None, ack=None):
     """Appends "<id>\\t<url>" for each valid LINK line, once per id, to path, which is made at the first link, and to
-    index when given; a line starting with { (a source that failed, fares._log) goes to diagnostics when given, and
+    index when given; a line starting with { (a source that failed, search.flights.log) goes to diagnostics when given, and
     every other line to passthrough. With ack, a STEP line is drawn over the one before, and ack hears when an empty one
     left none. It never stops reading: the core's stderr has no other reader."""
     seen, out, broken, unindexed, drawn = set(), None, False, False, False

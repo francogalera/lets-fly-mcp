@@ -1,9 +1,8 @@
 """Turns Google's ds:1 data into what a search returns: one result row into an Itinerary, and the price reference."""
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
-from letsfly.models import Itinerary, Layover, Leg
+from letsfly.models import Itinerary, Layover, Leg, overnight
 
-NIGHT_ENDS = time(5)
 WEEK = 7
 TO_ORIGIN_DAY = timedelta(hours=13)
 # A malformed row raises, and plain indexing raises on purpose: both searches skip that row and keep the others, and
@@ -19,7 +18,7 @@ def itinerary(row) -> Itinerary:
         raise ValueError(f"price is not a non-negative number: {price}")
     _check_positive(minutes, "duration")
     layovers = [Layover(a.destination, max(int((b.departs - a.arrives).total_seconds() // 60), 0),
-                        _overnight(a.arrives, b.departs), a.destination != b.origin) for a, b in zip(legs, legs[1:])]
+                        overnight(a.arrives, b.departs), a.destination != b.origin) for a, b in zip(legs, legs[1:])]
     checked, carry_on = _bags(row)
     return Itinerary(legs, price, minutes, layovers, _at(detail, 12) is True, carry_on, checked)
 
@@ -71,11 +70,6 @@ def _history(points):
 def _amount(value):
     usable = isinstance(value, int | float) and not isinstance(value, bool) and 0 < value < 1e308
     return float(value) if usable else None
-
-
-def _overnight(arrives, departs):
-    """The layover touches the night: it crosses midnight, or starts before 05:00 (EZE 00:25 to 18:40)."""
-    return arrives.date() != departs.date() or arrives.time() < NIGHT_ENDS
 
 
 def _leg(fl) -> Leg:

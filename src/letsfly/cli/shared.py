@@ -1,7 +1,6 @@
 """The container the terminal's commands share: bin/flights starts it with this module and runs each command in it with
-docker exec. It ends after SECONDS with no command, or on SIGTERM once none is left. Usage: python -m letsfly.shared SECONDS"""
+docker exec. It ends after SECONDS with no command, or on SIGTERM once none is left. Usage: python -m letsfly.cli.shared SECONDS"""
 import atexit
-import contextlib
 import fcntl
 import os
 import signal
@@ -14,7 +13,6 @@ ON = os.environ.get("FLIGHTS_SHARED") == "1"
 # Every command holds a shared lock on it while it runs, and bin/flights touches it just before, which puts the end off;
 # once the container is ending it is no longer empty
 COMMANDS = "/tmp/flights-commands"
-SEARCH = "/tmp/flights-search"
 # Tells bin/flights that the container was ending, so nothing ran
 ENDING = 75
 # Seconds a retired container waits for a command that touched the file and is still starting
@@ -50,17 +48,6 @@ def enter(path=COMMANDS):
         sys.exit(ENDING)
     atexit.register(os.utime, fd)
     threading.Thread(target=_until_stdin_ends, daemon=True).start()
-
-
-@contextlib.contextmanager
-def one_at_a_time():
-    """Waits for the other commands of the container that are inside; alone in its process, for none."""
-    if not ON:
-        yield
-        return
-    with open(SEARCH, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
 
 
 def _open(path):

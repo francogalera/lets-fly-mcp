@@ -17,7 +17,7 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from letsfly.mcp import problems  # noqa: E402  stdlib only, so it runs on the host
+from letsfly.mcp.protocol import problems  # noqa: E402  stdlib only, so it runs on the host
 
 LAUNCHER = sys.argv[1]
 if sys.argv[2:] not in ([], ["--no-filters"]):
@@ -36,8 +36,6 @@ with open(LAUNCHER) as f:
 ALLOWED = re.search(r"^ALLOW=(\S+)$", source, re.M).group(1).split(",")
 METASEARCH = re.search(r"^METASEARCH=(\S+)$", source, re.M).group(1)
 EXPECTED_EGRESS = {f"ALLOW {host}:443" for host in ALLOWED} | {"BLOCK example.com:443", f"TRACE {METASEARCH}:443"}
-# An external limit, not a broken build: the metasearch can refuse a shared IP, as CI runners have
-LIMITS = {"metasearch_blocked", "metasearch_challenge"}
 failures, pids = [], []
 
 

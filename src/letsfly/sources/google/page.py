@@ -2,7 +2,7 @@
 import json
 import re
 
-from letsfly import client
+from letsfly.sources.google import client
 
 BLOB = re.compile(r"AF_initDataCallback\((\{.*?\})\);", re.S)
 KEY = re.compile(r"key:\s*'([^']+)'")

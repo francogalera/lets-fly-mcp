@@ -4,8 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from letsfly import decode, models, page, params, progress, tfs
-from letsfly.client import NO_PAYLOAD, VERIFYING_HINT, SearchError, SearchRejected, SearchUnreadable, SearchVerifying
+from letsfly import models
+from letsfly.sources.google import decode, page, tfs
+from letsfly.sources.google.client import (NO_PAYLOAD, VERIFYING_HINT, SearchError, SearchRejected, SearchUnreadable,
+                                           SearchVerifying)
 from letsfly.errors import FlightsError
 
 POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix="letsfly")
@@ -21,7 +23,7 @@ FILTERS = {"airlines": "airlines", "window": "departure_window", "return_window"
 # What a return page is checked against, so what can leave it without rows
 RETURN_FILTERS = ("airlines", "return_window", "stops", "avoid", "return_arrive", "max_minutes", "max_layover",
                   "single_ticket")
-CABINS = {seat: name for name, seat in params.SEATS.items()}
+CABINS = {seat: name for name, seat in models.SEATS.items()}
 
 
 class NoFlights(FlightsError):
@@ -167,7 +169,7 @@ def _codes(airports):
 def _completed(rows, plain, search):
     """Google's filter can lose rows or prices the page without it has, as an airline and a cabin together can. That
     page does not look at who sells, so with airlines its price can be another seller's."""
-    found = _decode_all(plain)
+    found = decode_all(plain)
     names = airline_names(found)
     kept = [itinerary for itinerary in found if _keep(itinerary, search, names)]
     prices = {_flight_numbers(itinerary): itinerary.price for itinerary in kept}
@@ -313,10 +315,11 @@ class _Health:
     skipped: int = 0
 
 
-def dates(search, days, stays=(None,)):
+def dates(search, days, stays=(None,), step=None):
     """Cheapest price per departure day and stay (None: one way), one page each: ([(day, return day or None, price)],
     days with no price and a page that failed, how many have a price and a page that failed, and the days with no price
-    whose every failed page was Google asking to verify the session)."""
+    whose every failed page was Google asking to verify the session). step, when given, hears how many pages are
+    done."""
     if len(days) > MAX_DATES:
         raise models.ValidationError(
             f"The range has {len(days)} dates and the limit is {MAX_DATES}: each date costs a whole Google page",
@@ -324,10 +327,11 @@ def dates(search, days, stays=(None,)):
     health = _Health(threading.Lock())
     pairs = [(day, stay) for stay in stays for day in days]
     what, outcomes = "dates" if len(stays) == 1 else "pages", []
-    progress.step(f"Google Flights: 0 of {len(pairs)} {what}")
+    step = step or (lambda text: None)
+    step(f"Google Flights: 0 of {len(pairs)} {what}")
     for outcome in POOL.map(lambda pair: _price_day(search, *pair, health), pairs):
         outcomes.append(outcome)
-        progress.step(f"Google Flights: {len(outcomes)} of {len(pairs)} {what}")
+        step(f"Google Flights: {len(outcomes)} of {len(pairs)} {what}")
     return _collect(outcomes, len(pairs), health.skipped, what)
 
 
@@ -355,7 +359,7 @@ def _price_day(search, day, trip_days, health):
             return _Day(day.isoformat(), failure=NO_PAYLOAD, blocked=True)
         with health.lock:
             health.loaded = True
-        prices = [itinerary.price for itinerary in _decode_all(data) if _keep(itinerary, search) and itinerary.price]
+        prices = [itinerary.price for itinerary in decode_all(data) if _keep(itinerary, search) and itinerary.price]
     except Exception as e:  # noqa: BLE001 - one bad date must not sink the sweep
         return _Day(day.isoformat(), failure=f"{type(e).__name__}: {e}")
     if not prices:
@@ -363,7 +367,8 @@ def _price_day(search, day, trip_days, health):
     return _Day(day.isoformat(), price=(travel[0].isoformat(), travel[1].isoformat() if trip_days else None, min(prices)))
 
 
-def _decode_all(data):
+def decode_all(data):
+    """Every row of a page as an Itinerary, before any filter; a row that cannot be read is skipped."""
     found = []
     if not isinstance(data, list):
         return found

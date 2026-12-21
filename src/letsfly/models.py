@@ -1,8 +1,11 @@
 """The shapes a search works with: what is asked (Search), what comes back (Itinerary) and the clock."""
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from letsfly.errors import FlightsError
+
+SEATS = {"ECONOMY": 1, "PREMIUM_ECONOMY": 2, "BUSINESS": 3, "FIRST": 4}
+NIGHT_ENDS = time(5)
 
 
 class ParseError(FlightsError, ValueError):
@@ -21,6 +24,11 @@ def now() -> datetime:
 
 def today() -> date:
     return now().date()
+
+
+def overnight(arrives, departs):
+    """The layover touches the night: it crosses midnight, or starts before 05:00 (EZE 00:25 to 18:40)."""
+    return arrives.date() != departs.date() or arrives.time() < NIGHT_ENDS
 
 
 def earliest_day() -> date:

@@ -4,7 +4,9 @@ import http.server
 import threading
 import unittest
 
-from letsfly import client, egress, errors
+from letsfly import errors
+from letsfly.sources import egress
+from letsfly.sources.google import client
 
 PAGE = "https://www.google.com/travel/flights?tfs=x&hl=en"
 MARKED = "https://www.google.com/sgsync?continue=https://www.google.com/travel/flights%3Ftfs%3Dx"
