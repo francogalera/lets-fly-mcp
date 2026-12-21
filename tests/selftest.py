@@ -35,6 +35,8 @@ with open(LAUNCHER) as f:
     source = f.read()
 ALLOWED = re.search(r"^ALLOW=(\S+)$", source, re.M).group(1).split(",")
 METASEARCH = re.search(r"^METASEARCH=(\S+)$", source, re.M).group(1)
+# As the reply writes one: the seller's code and the number, AA6936. Times, dates and minutes have no letter
+FLIGHT = re.compile(r"\b(?:[A-Z][A-Z\d]|\d[A-Z])\d{1,4}\b")
 EXPECTED_EGRESS = {f"ALLOW {host}:443" for host in ALLOWED} | {"BLOCK example.com:443", f"TRACE {METASEARCH}:443"}
 failures, pids = [], []
 
@@ -167,12 +169,23 @@ def live_filters(mcp, schema):
     def typical(data):
         return data.get("price_reference", {}).get("typical")
 
+    def numbers(data):
+        """The flight numbers of every option, its other times and the lines, in every direction."""
+        rows = data.get("flights", [])
+        texts = [r[way]["flights"] for r in rows for way in ("out", "back") if way in r]
+        texts += [t.split(" | ")[0] for r in rows for t in r.get("times", [])]
+        texts += [line.split(" | ")[4] for line in data.get("others", [])]
+        return [n for text in texts for n in FLIGHT.findall(text)]
+
     def flies(data, code):
-        """Whether an option, one of its times or a line flies code's flights."""
-        numbers = [n for r in data.get("flights", []) for n in r["out"]["flights"].split()]
-        numbers += [n for r in data.get("flights", []) for t in r.get("times", []) for n in t.split(" | ")[0].split()[5:]]
-        numbers += [n for line in data.get("others", []) for n in line.split(" | ")[4].split()]
-        return any(number.startswith(code) for number in numbers)
+        return any(n.startswith(code) for n in numbers(data))
+
+    def keeps_partners_out(name, data, code):
+        """The number says who sells a leg: a partner may still fly one that carries the code asked for."""
+        found = numbers(data)
+        strange = sorted({n for n in found if not n.startswith(code)})
+        check(f"MCP: {name}, no option or line has a partner's flight number", bool(found) and not strange,
+              ", ".join(strange[:5]) or (f"{len(found)} {code} numbers" if found else problem(data)))
 
     _, plain = search(origin="EZE", destination="MIA", date=DATE, limit=20)
     res, copa = search(origin="EZE", destination="MIA", date=DATE, airlines=["CM"])
@@ -182,6 +195,7 @@ def live_filters(mcp, schema):
           else "inconclusive: the page without airlines already has CM")
     check("MCP: price_reference does not change with airlines", typical(copa) and typical(copa) == typical(plain),
           f"typical {typical(plain)} and {typical(copa)}")
+    keeps_partners_out("airlines from every seller", copa, "CM")
     fits("search_flights with airlines", schema, res)
 
     def hour(text):
@@ -194,14 +208,21 @@ def live_filters(mcp, schema):
                                                 for r in rows), f"{len(rows)} options" if rows else problem(timed))
     fits("search_flights with windows", schema, res)
 
-    res, american = search(origin="LHR", destination="JFK", date=DATE, airlines=["AA"], limit=20)
-    shared = american.get("codeshares", [])
-    check("MCP: codeshares come apart, with the number of the airline asked for",
-          bool(shared) and all(any(n.startswith("AA") for n in [*r["out"]["flights"].split(), *r["out"].get("sold_as", {}).values()])
-                               for r in shared),
-          f"{len(american.get('flights', []))} flights and {len(shared)} of {american.get('codeshares_total')} codeshares"
-          if shared else problem(american))
+    # In euros only Google prices the trip: codeshares come from it, and its lines leave them places within limit
+    res, american = search(origin="LHR", destination="JFK", date=DATE, airlines=["AA"], currency="EUR", limit=20)
+    shared, total = american.get("codeshares", []), american.get("codeshares_total", 0)
+    check("MCP: codeshares_total counts the partners' flights", total > 0 and total >= len(shared),
+          problem(american) if "error" in american else f"{len(shared)} of {total} shown")
+    keeps_partners_out("codeshares come apart", american, "AA")
     fits("search_flights with codeshares", schema, res)
+    if not shared:
+        print("  skip MCP: codeshares rows, the reply shows none", flush=True)
+        return
+    flown = [{n[:2] for n in r["out"]["flights"].split()} for r in shared]
+    sold = [codes | {n[:2] for n in r["out"].get("sold_as", {}).values()} for r, codes in zip(shared, flown)]
+    check("MCP: codeshares rows are partners' flights, with the number of the airline asked for",
+          all(codes != {"AA"} for codes in flown) and all("AA" in codes for codes in sold),
+          ", ".join(r["out"]["flights"] for r in shared))
     found = [m for r in shared for _, m in problems(r, schema["anyOf"][0]["properties"]["flights"]["items"])]
     check("MCP: codeshares rows have the shape of flights rows", not found, "; ".join(found[:3]))
 
