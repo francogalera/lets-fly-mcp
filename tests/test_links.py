@@ -1,6 +1,7 @@
 """Short links: the core hands out http://127.0.0.1:18375/<id>, the host appends each link to its session's file, and
 the link server redirects each id to its url."""
 import contextlib
+import datetime
 import fcntl
 import http.client
 import io
@@ -21,10 +22,25 @@ from letsfly import links
 URL = "https://www.google.com/travel/flights/booking?tfs=CBwQAhoeEgoyMDI2LTEyLTEw&curr=USD&hl=en"
 SELLER = "https://www.seller.example/cancún-desde-buenos-aires.html"
 OLD = "https://www.google.com/travel/flights/booking?tfs=old"
+TODAY = datetime.date(2027, 3, 24)  # a Wednesday
 
 
 def line(url):
     return f"LINK {links.key(url)} {url}\n"
+
+
+def entry(url, day=TODAY):
+    return f"{links.key(url)}\t{url}\t{day}\n"
+
+
+def ago(days):
+    return TODAY - datetime.timedelta(days=days)
+
+
+def give(root, url, day=TODAY, name="mcp-1"):
+    """What a session that starts on day and gives url leaves in root."""
+    links.record(io.StringIO(line(url)), links.session_file(root, name, day.timetuple()), io.StringIO(), root,
+                 today=lambda: day)
 
 
 class Short(unittest.TestCase):
@@ -39,6 +55,11 @@ class Short(unittest.TestCase):
         self.assertEqual(first, again)
         self.assertEqual(first, f"http://127.0.0.1:18375/{links.key(URL)}")
         self.assertEqual(stderr.getvalue(), line(URL) * 2)
+
+    def test_an_id_has_16_characters_of_the_sha256(self):
+        self.assertEqual(links.key(URL), "sw4odyvsoqau4d57")  # openssl dgst -sha256 -binary | base32
+        with mock.patch.object(links, "ON", True), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(links.short(URL), "http://127.0.0.1:18375/sw4odyvsoqau4d57")
 
     def test_links_that_are_not_plain_https_stay_long(self):
         with mock.patch.object(links, "ON", True):
@@ -57,9 +78,9 @@ class Record(unittest.TestCase):
             path = os.path.join(root, "2027", "03", "24", "164737-mcp-1.tsv")
             passthrough = io.StringIO()
             links.record(io.StringIO(line(URL) + "Traceback (most recent call last):\n" + line(URL) + line(SELLER)),
-                         path, passthrough)
+                         path, passthrough, today=lambda: TODAY)
             with open(path, encoding="utf-8") as f:
-                self.assertEqual(f.read(), f"{links.key(URL)}\t{URL}\n{links.key(SELLER)}\t{SELLER}\n")
+                self.assertEqual(f.read(), entry(URL) + entry(SELLER))
             self.assertEqual(passthrough.getvalue(), "Traceback (most recent call last):\n")
 
     def test_diagnostics_a_failed_source_goes_to_the_log_and_the_rest_to_the_terminal(self):
@@ -143,12 +164,19 @@ class Record(unittest.TestCase):
         evil = "https://evil.test/x"
         with tempfile.TemporaryDirectory() as root:
             passthrough = io.StringIO()
-            lines = [f"LINK aaaaaaaa {evil}\n",  # an id that is not the hash of its url
+            lines = [f"LINK {'a' * 16} {evil}\n",  # an id that is not the hash of its url
                      f"LINK {links.key('javascript:alert(1)')} javascript:alert(1)\n",
                      f"LINK {links.key(evil + chr(34))} {evil}\"><script>\n"]
             links.record(io.StringIO("".join(lines)), os.path.join(root, "x.tsv"), passthrough)
             self.assertEqual(os.listdir(root), [])
             self.assertEqual(passthrough.getvalue(), "".join(lines))
+
+    def test_an_id_without_its_16_characters_is_not_recorded(self):
+        old = f"LINK {links.key(URL)[:8]} {URL}\n"  # as versions before gave it
+        with tempfile.TemporaryDirectory() as root:
+            passthrough = io.StringIO()
+            links.record(io.StringIO(old), os.path.join(root, "x.tsv"), passthrough)
+            self.assertEqual((os.listdir(root), passthrough.getvalue()), ([], old))
 
     def test_a_folder_it_cannot_write_drops_the_links_but_not_the_rest(self):
         with tempfile.TemporaryDirectory() as root:
@@ -163,30 +191,45 @@ class Record(unittest.TestCase):
 
     def test_an_index_it_cannot_append_to_keeps_the_session_file_whole_and_says_so(self):
         with tempfile.TemporaryDirectory() as root:
-            index = os.path.join(root, links.INDEX)
+            index = os.path.join(root, "index-2027-03-22.tsv")
             os.mkdir(index)  # a folder where the index goes
             session, passthrough = os.path.join(root, "2027", "03", "24", "x.tsv"), io.StringIO()
-            links.record(io.StringIO(line(URL) + line(SELLER)), session, passthrough, index)
+            links.record(io.StringIO(line(URL) + line(SELLER)), session, passthrough, root, today=lambda: TODAY)
             with open(session, encoding="utf-8") as f:
-                self.assertEqual(f.read(), f"{links.key(URL)}\t{URL}\n{links.key(SELLER)}\t{SELLER}\n")
+                self.assertEqual(f.read(), entry(URL) + entry(SELLER))
             out = passthrough.getvalue().splitlines()
             self.assertEqual(len(out), 1)
             self.assertTrue(out[0].startswith(f"flights: new links of this session open once the link server restarts: "
                                               f"{index} "), out[0])
 
+    def test_each_link_goes_with_its_day_to_the_index_of_its_week(self):
+        sunday, monday = datetime.date(2027, 3, 21), datetime.date(2027, 3, 22)
+        # A session open past midnight: the same link twice on Sunday, then again and another one on Monday
+        days = iter([sunday, sunday, monday, monday])
+        with tempfile.TemporaryDirectory() as root:
+            links.record(io.StringIO(line(URL) * 3 + line(SELLER)), os.path.join(root, "x.tsv"), io.StringIO(), root,
+                         today=lambda: next(days))
+            written = {}
+            for name in os.listdir(root):
+                with open(os.path.join(root, name), encoding="utf-8") as f:
+                    written[name] = f.read()
+        both = entry(URL, monday) + entry(SELLER, monday)
+        self.assertEqual(written, {"x.tsv": entry(URL, sunday) + both, "index-2027-03-15.tsv": entry(URL, sunday),
+                                   "index-2027-03-22.tsv": both})
+
     def test_the_recorder_reads_utf8_whatever_the_locale(self):
-        not_utf8 = b"LINK abcdefgh https://example.test/\xff\n"  # passes through as it came
+        not_utf8 = b"LINK abcdefghabcdefgh https://example.test/\xff\n"  # passes through as it came
         with tempfile.TemporaryDirectory() as root:
             r = subprocess.run([sys.executable, "-I", "-X", "utf8=0", links.__file__, "record", root, "mcp-1"],
                                input=(line(SELLER) + "año\n").encode() + not_utf8, capture_output=True, timeout=30,
                                env={"LC_ALL": "C", "PATH": os.environ.get("PATH", "")})
             self.assertEqual(r.stderr, "año\n".encode() + not_utf8)
             paths = sorted(os.path.join(d, f) for d, _, files in os.walk(root) for f in files)
+            self.assertEqual([name[:6] for name in os.listdir(root) if name.endswith(".tsv")], ["index-"])
             self.assertEqual(len(paths), 2)
             for path in paths:
                 with open(path, encoding="utf-8") as f:
-                    self.assertEqual(f.read(), f"{links.key(SELLER)}\t{SELLER}\n")
-            self.assertIn(os.path.join(root, links.INDEX), paths)
+                    self.assertTrue(f.read().startswith(f"{links.key(SELLER)}\t{SELLER}\t"))
 
 
 class Server(unittest.TestCase):
@@ -194,12 +237,12 @@ class Server(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = folder.name
-        self.session = os.path.join(self.root, "2027", "03", "24", "164737-mcp-1.tsv")
-        self.index = os.path.join(self.root, links.INDEX)
-        links.record(io.StringIO(line(URL)), self.session, io.StringIO(), self.index)
+        self.day = TODAY
+        self.index = os.path.join(self.root, "index-2027-03-22.tsv")
+        give(self.root, URL)
         with open(os.path.join(self.root, f"{links.key(OLD)}.html"), "w") as f:
             f.write(f"a page from the file:// links, which the server ignores: {OLD}")
-        self.httpd = links.server(self.root, port=0)
+        self.httpd = links.server(self.root, port=0, today=lambda: self.day)
         threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
@@ -221,22 +264,60 @@ class Server(unittest.TestCase):
         self.assertEqual(self.get(f"/{links.key(URL)}", method="HEAD"), (302, URL, b""))
 
     def test_a_session_that_starts_after_the_server_opens_too(self):
-        links.record(io.StringIO(line(SELLER)), os.path.join(self.root, "2027", "03", "25", "090000-mcp-2.tsv"),
-                     io.StringIO(), self.index)
+        give(self.root, SELLER, name="mcp-2")
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 302)
+
+    def test_a_link_given_any_day_of_the_week_opens_with_the_server_running(self):
+        for days in range(1, 8):  # 15 days before a Monday is a Sunday, so its weeks are one more
+            self.day = TODAY + datetime.timedelta(days=days)
+            url = f"{URL}&day={self.day}"
+            give(self.root, url, self.day)
+            self.assertEqual(self.get(f"/{links.key(url)}")[0], 302, self.day.strftime("%A"))
 
     def test_a_link_appended_after_a_refresh_opens_too(self):
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 404)
-        links.record(io.StringIO(line(URL + "&x=1")), self.session, io.StringIO(), self.index)
+        give(self.root, URL + "&x=1")
         self.assertEqual(self.get(f"/{links.key(URL + '&x=1')}")[:2], (302, URL + "&x=1"))
 
     def test_an_unknown_id_reads_no_file_that_did_not_grow(self):
         with mock.patch("builtins.open", wraps=open) as opened:
-            self.assertEqual(self.get("/aaaaaaaa")[0], 404)
+            self.assertEqual(self.get(f"/{'a' * 16}")[0], 404)
         self.assertEqual(opened.call_count, 0)
 
+    def test_an_id_without_its_16_characters_is_not_found_though_an_old_file_has_it(self):
+        old = links.key(SELLER)[:8]
+        with open(self.index, "a", encoding="utf-8") as f:
+            f.write(f"{old}\t{SELLER}\n{old}\t{SELLER}\t{TODAY}\n")
+        self.assertEqual(self.get(f"/{old}")[:2], (404, None))
+
+    def test_a_link_opens_for_15_days_and_not_on_the_16th(self):
+        for days, status in (14, 302), (15, 302), (16, 404):
+            url = f"{URL}&days={days}"
+            give(self.root, url, ago(days))
+            self.assertEqual(self.get(f"/{links.key(url)}")[0], status, days)
+
+    def test_a_link_opens_for_15_days_with_the_server_running(self):
+        for days, status in (15, 302), (16, 404):
+            self.day = TODAY + datetime.timedelta(days=days)
+            self.assertEqual(self.get(f"/{links.key(URL)}")[0], status, days)
+
+    def test_a_link_given_again_opens_for_15_days_more(self):
+        self.day = TODAY + datetime.timedelta(days=16)
+        self.assertEqual(self.get(f"/{links.key(URL)}")[0], 404)
+        give(self.root, URL, self.day, "mcp-2")
+        self.assertEqual(self.get(f"/{links.key(URL)}")[0], 302)
+        with open(links.week_file(self.root, self.day), "a", encoding="utf-8") as f:  # an older day, read last
+            f.write(entry(URL, TODAY))
+        self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 404)  # an unknown id has the index read
+        self.assertEqual(self.get(f"/{links.key(URL)}")[0], 302)
+
+    def test_the_404_page_says_how_long_links_last(self):
+        self.day = TODAY + datetime.timedelta(days=16)
+        page = self.get(f"/{links.key(URL)}")[2]
+        self.assertIn(b"This link expired or does not exist: links open for 15 days.</p>", page)
+
     def test_a_url_beyond_ascii_goes_out_percent_encoded(self):
-        links.record(io.StringIO(line(SELLER)), self.session, io.StringIO(), self.index)
+        give(self.root, SELLER)
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[:2],
                          (302, "https://www.seller.example/canc%C3%BAn-desde-buenos-aires.html"))
 
@@ -253,25 +334,25 @@ class Server(unittest.TestCase):
             with self.subTest(ascii(char)), tempfile.TemporaryDirectory() as root:
                 links.record(io.StringIO(line(url)), os.path.join(root, "x.tsv"), io.StringIO())
                 self.assertEqual(os.listdir(root), [])
-                with open(self.index, "a", encoding="utf-8") as f:  # as an older version kept it
-                    f.write(f"{links.key(url)}\t{url}\n")
+                with open(self.index, "a", encoding="utf-8") as f:  # past the recorder
+                    f.write(entry(url))
                 self.assertEqual(self.get(f"/{links.key(url)}")[:2], (404, None))
 
     def test_a_line_still_being_written_waits(self):
         with open(self.index, "a", encoding="utf-8") as f:
-            f.write(f"{links.key(SELLER)}\t{SELLER[:30]}")
+            f.write(entry(SELLER)[:40])
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 404)
         with open(self.index, "a", encoding="utf-8") as f:
-            f.write(f"{SELLER[30:]}\n")
+            f.write(entry(SELLER)[40:])
         self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 302)
 
 
     def test_unknown_ids_cost_the_same_over_10000_files_and_a_later_link_opens_next(self):
         with tempfile.TemporaryDirectory() as root:
             for i in range(10_000):
-                path = os.path.join(root, "2026", f"{i % 12 + 1:02d}", f"{i % 28 + 1:02d}", f"{i:06d}-mcp-1.tsv")
-                links.record(io.StringIO(line(f"{URL}&n={i}")), path, io.StringIO())
-            httpd = links.server(root, port=0)
+                path = links.session_file(root, f"mcp-{i}", ago(i % 15).timetuple())
+                links.record(io.StringIO(line(f"{URL}&n={i}")), path, io.StringIO(), today=lambda: TODAY)
+            httpd = links.server(root, port=0, today=lambda: TODAY)
             threading.Thread(target=httpd.serve_forever, args=(0.05,), daemon=True).start()
             self.httpd, old = httpd, self.httpd
             try:
@@ -280,13 +361,88 @@ class Server(unittest.TestCase):
                 missed = [self.get(f"/{links.key(f'https://nowhere.test/{i}')}")[0] for i in range(100)]
                 self.assertLess(time.monotonic() - started, 0.5)
                 self.assertEqual(set(missed), {404})
-                links.record(io.StringIO(line(SELLER)), os.path.join(root, "2026", "12", "01", "x.tsv"), io.StringIO(),
-                             os.path.join(root, links.INDEX))
+                give(root, SELLER)
                 self.assertEqual(self.get(f"/{links.key(SELLER)}")[0], 302)
             finally:
                 self.httpd = old
                 httpd.shutdown()
                 httpd.server_close()
+
+
+class Prune(unittest.TestCase):
+    """What the server deletes when it starts and at the first moment of each day."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = os.path.join(folder.name, "links")
+        self.day = TODAY
+
+    def serve(self):
+        httpd = links.server(self.root, port=0, today=lambda: self.day)
+        threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return httpd
+
+    def files(self):
+        found = [os.path.join(folder, file) for folder, _, files in os.walk(self.root) for file in files]
+        return sorted(os.path.relpath(path, self.root) for path in found)
+
+    def put(self, name):
+        with open(os.path.join(self.root, name), "w", encoding="utf-8") as f:
+            f.write(entry(OLD))
+
+    def until(self, done):
+        deadline = time.monotonic() + 5
+        while not done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def test_what_no_longer_opens_is_pruned_at_the_start(self):
+        for day in datetime.date(2026, 12, 31), ago(40), ago(16), ago(15), ago(14):
+            give(self.root, f"{URL}&day={day}", day)
+        for name in "index.tsv", "notes.txt", "index-old.tsv":
+            self.put(name)
+        httpd = self.serve()
+        # 15 days before is a Tuesday, whose week began on the 8th and also holds the 16th day's line
+        self.assertEqual(self.files(), ["2027/03/09/000000-mcp-1.tsv", "2027/03/10/000000-mcp-1.tsv",
+                                        "index-2027-03-08.tsv", "index-old.tsv", "notes.txt"])
+        self.assertEqual(sorted(os.listdir(self.root)), ["2027", "index-2027-03-08.tsv", "index-old.tsv", "notes.txt"])
+        self.assertEqual(os.listdir(os.path.join(self.root, "2027")), ["03"])
+        self.assertEqual(set(httpd.index.urls), {links.key(f"{URL}&day={day}") for day in (ago(15), ago(14))}
+                         | {links.key(OLD)})
+
+    def test_an_index_is_pruned_when_its_sunday_no_longer_opens(self):
+        sunday = datetime.date(2027, 3, 7)
+        give(self.root, URL, sunday)
+        for days, there in (15, True), (16, False):
+            self.day = sunday + datetime.timedelta(days=days)
+            links.server(self.root, port=0, today=lambda: self.day).server_close()
+            self.assertEqual("index-2027-03-01.tsv" in self.files(), there, days)
+
+    def test_a_new_day_is_pruned_with_the_server_running(self):
+        give(self.root, URL)
+        httpd = self.serve()
+        self.assertEqual(set(httpd.index.urls), {links.key(URL)})
+        self.put("index.tsv")  # an agent still on the version before makes it again
+        self.day = TODAY + datetime.timedelta(days=21)
+        self.until(lambda: not httpd.index.urls and not self.files())
+        self.assertEqual((self.files(), httpd.index.urls, httpd.index.offsets), ([], {}, {}))
+
+    def test_what_cannot_be_pruned_is_said_and_the_server_goes_on(self):
+        give(self.root, URL)
+        give(self.root, SELLER, ago(16))
+        old = os.path.join(self.root, "2027", "03", "08")
+        with mock.patch.object(links.shutil, "rmtree", side_effect=PermissionError("not yours")), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            httpd = self.serve()
+        self.assertEqual(stderr.getvalue(), f"flights: links of more than 15 days ago stay in {old}: not yours\n")
+        with contextlib.closing(http.client.HTTPConnection(*httpd.server_address, timeout=5)) as conn:
+            conn.request("GET", f"/{links.key(URL)}", headers={"Host": f"127.0.0.1:{httpd.server_address[1]}"})
+            self.assertEqual(conn.getresponse().status, 302)
+
+    def test_a_folder_that_is_not_there_yet_is_pruned_as_empty(self):
+        self.assertEqual(self.serve().index.urls, {})
 
 
 class Ensure(unittest.TestCase):

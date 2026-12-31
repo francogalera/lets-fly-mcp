@@ -50,7 +50,7 @@ def fits(name, schema, res):
 
 def target(link):
     """Where a short link redirects on this machine, or None when it does not."""
-    found = re.fullmatch(r"http://127\.0\.0\.1:(\d+)(/[a-z2-7]{8})", link or "")
+    found = re.fullmatch(r"http://127\.0\.0\.1:(\d+)(/[a-z2-7]{16})", link or "")
     if not found:
         return None
     time.sleep(0.5)  # the link is recorded from the core's stderr, which can trail its reply by a moment

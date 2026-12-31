@@ -1,11 +1,15 @@
 """Short links http://127.0.0.1:18375/<id> in place of ~300-character booking links, which the agent altered when
 copying. The id is the url's hash. The core prints "LINK <id> <url>" on stderr; on the host, `links.py record` keeps
-them per session and `links.py serve` redirects. Python 3.9 and the standard library: the host runs it too."""
+them per session, and `links.py serve` redirects and deletes them after 15 days. Python 3.9 and the standard library:
+the host runs it too."""
 import base64
+import datetime
+import glob
 import hashlib
 import http.server
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -21,19 +25,20 @@ UNIT, LABEL = "flights-links.service", "lets-fly.links"
 # bin/flights turns short links on; without it links stay long (the tests)
 ON = os.environ.get("FLIGHTS_LINKS") == "1"
 # Surrogates are bytes that were not UTF-8, which no url holds. Control characters act on a terminal that prints them
-LINE = re.compile(r"LINK ([a-z2-7]{8}) (https://[^\s\x00-\x1f\x7f-\x9f\"'<>\\\ud800-\udfff]+)\n?")
-ID = re.compile(r"/([a-z2-7]{8})")
+LINE = re.compile(r"LINK ([a-z2-7]{16}) (https://[^\s\x00-\x1f\x7f-\x9f\"'<>\\\ud800-\udfff]+)\n?")
+ID = re.compile(r"/([a-z2-7]{16})")
 # progress.py's
 STEP = re.compile(r"STEP ([^\x00-\x1f\x7f-\x9f]*)\n")
 ERASE = "\r\x1b[K"
-# Every recorder also appends here, so an unknown id costs the server one stat however many session files there are
-INDEX = "index.tsv"
+# A link opens on its day and the 15 after it
+DAYS = 15
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _lock = threading.Lock()
 
 
 def key(url):
-    """8 base32 characters of the url's sha256: 40 bits, so thousands of links stay far from a collision."""
-    return base64.b32encode(hashlib.sha256(url.encode()).digest()).decode()[:8].lower()
+    """16 base32 characters of the url's sha256: 80 bits, so a seller cannot find a url that takes another's id."""
+    return base64.b32encode(hashlib.sha256(url.encode()).digest()).decode()[:16].lower()
 
 
 def valid(id, url):
@@ -64,11 +69,17 @@ def session_file(root, name, now=None):
     return os.path.join(root, time.strftime("%Y/%m/%d", now), f"{time.strftime('%H%M%S', now)}-{name}.tsv")
 
 
-def record(lines, path, passthrough, index=None, diagnostics=None, ack=None):
-    """Appends "<id>\\t<url>" for each valid LINK line, once per id, to path, which is made at the first link, and to
-    index when given; a line starting with { (a source that failed, search.flights.log) goes to diagnostics when given, and
-    every other line to passthrough. With ack, a STEP line is drawn over the one before, and ack hears when an empty one
-    left none. It never stops reading: the core's stderr has no other reader."""
+def week_file(root, day):
+    """root/index-YYYY-MM-DD.tsv, named after the Monday of day's week. Every recorder also appends there, so an unknown
+    id costs the server a stat per week however many session files there are."""
+    return os.path.join(root, f"index-{day - datetime.timedelta(days=day.weekday())}.tsv")
+
+
+def record(lines, path, passthrough, root=None, diagnostics=None, ack=None, today=datetime.date.today):
+    """Appends "<id>\\t<url>\\t<day>" for each valid LINK line, once per id and day, to path, which is made at the first
+    link, and to its week's index in root when given; a line starting with { (a source that failed, search.flights.log)
+    goes to diagnostics when given, and every other line to passthrough. With ack, a STEP line is drawn over the one
+    before, and ack hears when an empty one left none. It never stops reading: the core's stderr has no other reader."""
     seen, out, broken, unindexed, drawn = set(), None, False, False, False
 
     def show(line):
@@ -94,25 +105,28 @@ def record(lines, path, passthrough, index=None, diagnostics=None, ack=None):
             if not found or not valid(*found.groups()):
                 show(line)
                 continue
-            if found.group(1) in seen or broken:
+            day = today()
+            if (found.group(1), day) in seen or broken:
                 continue
-            seen.add(found.group(1))
+            seen.add((found.group(1), day))
+            entry = f"{found.group(1)}\t{found.group(2)}\t{day}\n"
             try:
                 if out is None:
                     os.makedirs(os.path.dirname(path), exist_ok=True)
                     out = open(path, "a", encoding="utf-8")
-                out.write(f"{found.group(1)}\t{found.group(2)}\n")
+                out.write(entry)
                 out.flush()
             except OSError as e:
                 broken = True
                 show(f"flights: links of this session cannot be kept in {path}: {e}\n")
                 continue
-            if index is None or unindexed:
+            if root is None or unindexed:
                 continue
+            index = week_file(root, day)
             try:
                 # One write per line: appends of several recorders interleave whole lines
                 with open(index, "a", encoding="utf-8") as shared:
-                    shared.write(f"{found.group(1)}\t{found.group(2)}\n")
+                    shared.write(entry)
             except OSError as e:
                 unindexed = True
                 show(f"flights: new links of this session open once the link server restarts: {index} "
@@ -145,23 +159,57 @@ def _diagnose(path, line):
 
 class Index:
     """Every id in the session files under root. Files only grow, so a read takes what each one gained; after the
-    first full refresh, an unknown id reads only the shared index."""
+    first full refresh, an unknown id reads only the weeks' indexes."""
 
-    def __init__(self, root):
-        self.root, self.urls, self.offsets = root, {}, {}
+    def __init__(self, root, today=datetime.date.today):
+        self.root, self.today, self.urls, self.offsets = root, today, {}, {}
+        self.pruned = None
         self.lock = threading.Lock()
 
     def get(self, id):
         with self.lock:
-            if id not in self.urls:
-                self._read(os.path.join(self.root, INDEX))
-            return self.urls.get(id)
+            if not self._open(id):
+                # Every week the 15 days touch; the last one may be the next, not there yet
+                for days in range(0, DAYS + 7, 7):
+                    self._read(week_file(self.root, self._oldest() + datetime.timedelta(days=days)))
+            return self.urls[id][1] if self._open(id) else None
+
+    def _oldest(self):
+        return self.today() - datetime.timedelta(days=DAYS)
+
+    def _open(self, id):
+        return id in self.urls and self.urls[id][0] >= str(self._oldest())
 
     def refresh(self):
         for folder, _, files in os.walk(self.root):
             for file in files:
                 if file.endswith(".tsv"):
                     self._read(os.path.join(folder, file))
+
+    def prune(self):
+        """Deletes the session folders and the weeks' indexes whose every link is past its days, and forgets them."""
+        self.pruned = self.today()
+        oldest = self._oldest()
+        # The index of versions before weeks had one; an agent still open on such a version makes it again
+        old = [os.path.join(self.root, "index.tsv")]
+        root, year, two = glob.escape(self.root), "[0-9]" * 4, "[0-9]" * 2
+        for folder in (year, f"{year}/{two}", f"{year}/{two}/{two}"):
+            for path in glob.glob(os.path.join(root, folder)):
+                date = os.path.relpath(path, self.root).replace(os.sep, "-")
+                if date < str(oldest)[:len(date)]:  # a year or a month goes once all its days do
+                    old.append(path)
+        last = week_file(self.root, oldest)
+        old += [path for path in glob.glob(os.path.join(root, f"index-{year}-{two}-{two}.tsv")) if path < last]
+        for path in old:
+            try:
+                (shutil.rmtree if os.path.isdir(path) else os.remove)(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print(f"flights: links of more than {DAYS} days ago stay in {path}: {e}", file=sys.stderr)
+        with self.lock:
+            self.urls = {id: kept for id, kept in self.urls.items() if self._open(id)}
+            self.offsets = {path: read for path, read in self.offsets.items() if os.path.exists(path)}
 
     def _read(self, path):
         start = self.offsets.get(path, 0)
@@ -175,10 +223,13 @@ class Index:
             return
         end = data.rfind(b"\n") + 1  # a line still being written waits for the next refresh
         self.offsets[path] = start + end
+        oldest = str(self._oldest())
         for line in data[:end].decode("utf-8", "replace").splitlines():
-            id, _, url = line.partition("\t")
-            if valid(id, url):
-                self.urls[id] = url
+            id, _, rest = line.partition("\t")
+            url, _, day = rest.partition("\t")
+            # The newest day counts: a link given again lasts from then
+            if DAY.fullmatch(day) and day >= oldest and day > self.urls.get(id, ("",))[0] and valid(id, url):
+                self.urls[id] = day, url
 
 
 class Redirect(http.server.BaseHTTPRequestHandler):
@@ -191,7 +242,8 @@ class Redirect(http.server.BaseHTTPRequestHandler):
         if found and self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}"):
             url = self.server.index.get(found.group(1))
         if url is None:
-            self.send_error(404)
+            # No full stop: the page adds its own
+            self.send_error(404, explain=f"This link expired or does not exist: links open for {DAYS} days")
             return
         self.send_response(302)
         # Header values travel as latin-1, so anything beyond ASCII goes percent-encoded
@@ -205,10 +257,18 @@ class Redirect(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def server(root, port=PORT):
-    """The link server on 127.0.0.1 only, with every session file already read."""
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), Redirect)
-    httpd.index = Index(root)
+class Server(http.server.ThreadingHTTPServer):
+    def service_actions(self):  # serve_forever's, twice a second
+        super().service_actions()
+        if self.index.pruned != self.index.today():
+            self.index.prune()
+
+
+def server(root, port=PORT, today=datetime.date.today):
+    """The link server on 127.0.0.1 only, with old links deleted and every session file already read."""
+    httpd = Server(("127.0.0.1", port), Redirect)
+    httpd.index = Index(root, today)
+    httpd.index.prune()
     httpd.index.refresh()
     return httpd
 
@@ -260,8 +320,7 @@ if __name__ == "__main__":
         if args[2:]:
             # A terminal's: bash has it ignore Ctrl-C, and a step drawn after bin/flights erased the line would stay
             signal.signal(signal.SIGINT, signal.SIG_DFL)
-        record(sys.stdin, session_file(*args[:2]), sys.stderr, os.path.join(args[0], INDEX), (args[2:] or [None])[0],
-               sys.stdout)
+        record(sys.stdin, session_file(*args[:2]), sys.stderr, args[0], (args[2:] or [None])[0], sys.stdout)
     elif command == "serve":  # serve ROOT
         server(args[0]).serve_forever()
     elif command == "ensure":

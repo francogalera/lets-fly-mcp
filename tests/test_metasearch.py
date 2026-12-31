@@ -529,7 +529,7 @@ class FlightsTool(Base):
         with mock.patch.object(links, "ON", True), contextlib.redirect_stderr(io.StringIO()) as err:
             rows = run.meta_flights("AEP", "MDZ", "2027-03-05", limit=1)["flights"]
         self.assertEqual(len(rows), 1)
-        self.assertEqual(re.findall(r"^LINK ([a-z2-7]{8}) ", err.getvalue(), re.M), [links.key(urls[0])])
+        self.assertEqual(re.findall(r"^LINK ([a-z2-7]{16}) ", err.getvalue(), re.M), [links.key(urls[0])])
 
     def test_a_row_with_a_link_carries_its_site_and_one_without_carries_neither(self):
         glued, operated, nonstop = self.run_tool()["flights"]
@@ -1249,14 +1249,14 @@ class Terminal(Base):
             {"airport": "MIA", "minutes": 105}]}
         one = {"route": "BOS-SCL-EZE", "layovers": [{"airport": "SCL", "minutes": 460}]}
         row = self.round_trip(long, one, price=980.0, airlines="Vueling Airlines, Ryanair, Aerolíneas Argentinas",
-                              link="http://127.0.0.1:18375/7caoita4", self_transfer=True)
+                              link="http://127.0.0.1:18375/7caoita4mznq2xkd", self_transfer=True)
         self.assertEqual(self.searched(self.round_trip(), others=[row, dict(row, seller="Agency", site="agency.test")],
                                        others_total=9)[6:], [
             "Other flights",
-            "2  USD 980  Vueling Airlines, Ryanair, Aerolíneas Argentinas  separate tickets  http://127.0.0.1:18375/7caoita4  "
+            "2  USD 980  Vueling Airlines, Ryanair, Aerolíneas Argentinas  separate tickets  http://127.0.0.1:18375/7caoita4mznq2xkd  "
             "Google Flights",
             "   05:50 EZE → 09:40 BOS +2  51h48  3 stops 39h25   10:00 BOS → 01:00 EZE +1  13h00  1 stop 7h40",
-            "3  USD 980  Vueling Airlines, Ryanair, Aerolíneas Argentinas  separate tickets  http://127.0.0.1:18375/7caoita4  "
+            "3  USD 980  Vueling Airlines, Ryanair, Aerolíneas Argentinas  separate tickets  http://127.0.0.1:18375/7caoita4mznq2xkd  "
             "Agency (agency.test)",
             "   05:50 EZE → 09:40 BOS +2  51h48  3 stops 39h25   10:00 BOS → 01:00 EZE +1  13h00  1 stop 7h40",
             "",
@@ -1302,7 +1302,7 @@ class Terminal(Base):
         self.assertTrue(printed[1].startswith("1  price unknown  JetSMART"), printed[1])
 
     def test_style_and_width_are_the_terminals(self):
-        link = "http://127.0.0.1:18375/7caoita4"
+        link = "http://127.0.0.1:18375/7caoita4mznq2xkd"
         row = self.round_trip(price=980.0, airlines="Vueling Airlines, Ryanair, Aerolíneas Argentinas", link=link,
                               times=[self.round_trip(None, {"flights": "JA2", "depart": "2026-12-20 12:00"})], times_total=1)
         plain = self.searched(row, others=[row], others_total=9)
