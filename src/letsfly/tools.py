@@ -13,7 +13,6 @@ Currency = Annotated[str, "Currency of every price"]
 CurrencyCode = Annotated[str, f"ISO 4217 code of every price; Google Flights prices in these {len(search.CURRENCIES)}: "
                               f"{' '.join(sorted(search.CURRENCIES))}"]
 CODESHARE_ROWS = 3
-GOOGLE = "google.com"
 
 
 class Layover(TypedDict):
@@ -193,7 +192,7 @@ def _google_row(trip, query, currency, shared_with=frozenset()):
     names = [leg.airline_name for direction in (outbound, back) if direction for leg in direction.legs]
     row = {"price": fare.price, "airlines": ", ".join(dict.fromkeys(names)),
            "bags": {"carry_on": fare.carry_on, "checked": fare.checked}, "out": _direction(outbound, shared_with),
-           "seller": None, "site": GOOGLE}
+           "seller": None, "site": google.SITE}
     if back and back.price is None and outbound.price is not None:
         row["price_estimated"] = True
     if fare.price_other_seller:

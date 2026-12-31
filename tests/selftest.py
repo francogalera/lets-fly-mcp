@@ -17,27 +17,16 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from letsfly.mcp.protocol import problems  # noqa: E402  stdlib only, so it runs on the host
+from letsfly.mcp.check import problems  # noqa: E402  stdlib only, so it runs on the host
 
-LAUNCHER = sys.argv[1]
-if sys.argv[2:] not in ([], ["--no-filters"]):
-    sys.exit("usage: flights selftest [--no-filters]")
-FILTERS = not sys.argv[2:]
-IMAGE = subprocess.run([LAUNCHER, "image"], capture_output=True, text=True, check=True).stdout.strip()
 LOG = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "flights", "egress.log")
 BUDGET = os.path.expanduser("~/.local/state/flights/metasearch-budget.log")
 DAY = datetime.date.today() + datetime.timedelta(days=45)
 DATE, RETURN, RANGE_END = (DAY + datetime.timedelta(days=n) for n in (0, 10, 4))
 DATE, RETURN, RANGE_END = DATE.isoformat(), RETURN.isoformat(), RANGE_END.isoformat()
 ROUTE = ("EZE", "GRU")
-# What the proxy lets through, read from the launcher's ALLOW; the test itself causes the BLOCK
-with open(LAUNCHER) as f:
-    source = f.read()
-ALLOWED = re.search(r"^ALLOW=(\S+)$", source, re.M).group(1).split(",")
-METASEARCH = re.search(r"^METASEARCH=(\S+)$", source, re.M).group(1)
 # As the reply writes one: the seller's code and the number, AA6936. Times, dates and minutes have no letter
 FLIGHT = re.compile(r"\b(?:[A-Z][A-Z\d]|\d[A-Z])\d{1,4}\b")
-EXPECTED_EGRESS = {f"ALLOW {host}:443" for host in ALLOWED} | {"BLOCK example.com:443", f"TRACE {METASEARCH}:443"}
 failures, pids = [], []
 
 
@@ -477,4 +466,16 @@ def main():
     sys.exit(1 if failures else 0)
 
 
-main()
+if __name__ == "__main__":
+    LAUNCHER = sys.argv[1]
+    if sys.argv[2:] not in ([], ["--no-filters"]):
+        sys.exit("usage: flights selftest [--no-filters]")
+    FILTERS = not sys.argv[2:]
+    IMAGE = subprocess.run([LAUNCHER, "image"], capture_output=True, text=True, check=True).stdout.strip()
+    # What the proxy lets through, read from the launcher's ALLOW; the test itself causes the BLOCK
+    with open(LAUNCHER) as f:
+        source = f.read()
+    ALLOWED = re.search(r"^ALLOW=(\S+)$", source, re.M).group(1).split(",")
+    METASEARCH = re.search(r"^METASEARCH=(\S+)$", source, re.M).group(1)
+    EXPECTED_EGRESS = {f"ALLOW {host}:443" for host in ALLOWED} | {"BLOCK example.com:443", f"TRACE {METASEARCH}:443"}
+    main()

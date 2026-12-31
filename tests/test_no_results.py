@@ -1,4 +1,4 @@
-"""search_flights without rows says why, and Google's refusals and horizon read as what they are (LET-23), on pages
+"""search_flights without rows says why, and Google's refusals and horizon read as what they are, on pages
 written by hand after the ones captured live on 2026-11-08."""
 import contextlib
 import io

@@ -2,6 +2,7 @@
 import base64
 from urllib.parse import quote
 
+SITE = "google.com"
 PAGE = "https://www.google.com/travel/flights"
 BOOKING = "https://www.google.com/travel/flights/booking"
 MAX_U64 = (1 << 64) - 1
