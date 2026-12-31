@@ -47,9 +47,9 @@ The metasearch prices in USD, from one airport or city to another. Outside that,
 
 ## Links
 
-Results carry short links, `http://127.0.0.1:18375/<id>`, because the agent sometimes changed the 300-character booking URLs when it copied them. Each id is a hash of its URL, so it opens only that page. Each result names its `seller` and `site`, the domain you will pay on; a Google Flights fare has no seller, and its link opens the page that lists where to buy.
+Results carry short links, `http://127.0.0.1:18375/<id>`, because the agent sometimes changed the 300-character booking URLs when it copied them. Each id is 80 bits of its URL's hash, too many for two URLs to share one, so it opens only that page. Each result names its `seller` and `site`, the domain you will pay on; a Google Flights fare has no seller, and its link opens the page that lists where to buy.
 
-`flights links` serves the redirects on 127.0.0.1 only, as a user service the installer keeps running. Links never expire, though the fare behind one can sell out.
+`flights links` serves the redirects on 127.0.0.1 only, as a user service the installer keeps running. A link opens for 15 days, though the fare behind it can sell out sooner; after that it answers 404, and flights deletes its URL within a week.
 
 ## Security
 
