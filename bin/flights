@@ -57,9 +57,12 @@ LABELS=(--label "flights.pid=$$")
 PROXY=http://proxy:3128
 # bash as macOS ships it, for the tests
 BASH32=bash@sha256:b6252c62fc86114f93f02104a486c71e6569371d95950ea7479a2ffd6b47f16a
+# Python 3.9.6, as Apple's Command Line Tools bring it, for the tests of what runs on the host
+PYTHON39=python@sha256:4115592fd02679fb3d9e8c513cae33ad3fdd64747b64d32b504419d7118bcd7c
 
 build() {
   docker pull -q "$BASH32" >/dev/null
+  docker pull -q "$PYTHON39" >/dev/null
   docker build -f "$HERE/docker/Dockerfile" --target proxy -t "$PROXY_IMAGE" "$HERE"
   docker build -f "$HERE/docker/Dockerfile" --target core -t "$IMAGE" "$HERE"
 }
@@ -288,6 +291,7 @@ case "$1" in
   test)
     shift
     "$HERE/tests/bash32.sh" "$IMAGE" "$BASH32"
+    python3 -I "$HERE/tests/host_python39.py" "$HERE" "$PYTHON39"
     python3 -I "$HERE/tests/host_export.py" "$HERE/bin/release.py"
     python3 -I "$HERE/tests/host_shared.py" "$HERE"
     python3 -I "$HERE/tests/host_progress.py" "$HERE"

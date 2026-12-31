@@ -27,7 +27,7 @@ GROUPS = (
         ("links", "the link server, which runs as a service of the user"))),
     ("development", (
         ("build", "rebuild both images after changing src/ or docker/"),
-        ("test [ARGS]", "offline tests in the image, the launcher on bash 3.2, --from with git"),
+        ("test [ARGS]", "offline tests in the image, the launcher on bash 3.2, what the host runs on Python 3.9, --from with git"),
         ("selftest [--no-filters]", "live check: searches, filters, MCP, network blocking, cleanup"),
         ("audit [filters]", "live data checks: pair prices, dates, a burst, the filters, the complete list"),
         ("meta ORIGIN DESTINATION DATE [RETURN]", "the metasearch alone for one trip (spends 1 search)"),
@@ -187,8 +187,8 @@ def _parser():
     audit.add_argument("only", nargs="?", choices=["filters"], metavar="filters", help="only whether Google honors the filters")
     command("selftest", "Live check of the image: searches, filters, MCP, network blocking, cleanup.").add_argument(
         "--no-filters", action="store_true", help="without the checks that Google honors the filters")
-    command("test", "Offline tests in the image, the launcher on bash 3.2, --from with git. Any other argument goes to "
-            "unittest.", "-k test_help")
+    command("test", "Offline tests in the image, the launcher on bash 3.2, what the host runs on Python 3.9, --from with git. "
+            "Any other argument goes to unittest.", "-k test_help")
     for name, about in (("stop", "Stops the container the searches share, and any search in it. It stops by itself after 15 "
                                  "minutes without one; the agent's are left alone."),
                         ("mcp", "The MCP server over stdio, which your agent starts."),

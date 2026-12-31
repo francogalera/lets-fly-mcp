@@ -5,8 +5,8 @@ from letsfly.sources.google.client import SearchError, SearchVerifying
 from letsfly.sources.google.page import fetch_ds1
 from letsfly.sources.google.search import (FILTERS, FilteredOut, NoFlights, NoReturnFlights, NoRoundTripFare,
                                            airline_names, dates, decode_all, fits, flights, shape, split)
-from letsfly.sources.google.tfs import booking_link, search_page
+from letsfly.sources.google.tfs import SITE, booking_link, search_page
 
 __all__ = ["client", "SearchError", "SearchVerifying", "fetch_ds1", "FILTERS", "FilteredOut", "NoFlights",
            "NoReturnFlights", "NoRoundTripFare", "airline_names", "dates", "decode_all", "fits", "flights", "shape",
-           "split", "booking_link", "search_page"]
+           "split", "SITE", "booking_link", "search_page"]

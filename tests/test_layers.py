@@ -2,17 +2,20 @@
 the protocol, the progress line, the shared container) is for the reply and the entries only."""
 import ast
 import os
+import re
 import unittest
 
 from letsfly import models
 
 ROOT = os.path.dirname(models.__file__)
+# tests/run.sh leaves bin/, docker/ and datasets/ next to the tests
+HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = ["letsfly.models", "letsfly.errors", "letsfly.airports"]
 # Lowest first: each layer imports its own and the ones before it
 LAYERS = [BASE, ["letsfly.sources"], ["letsfly.search"], ["letsfly.tools"],
           ["letsfly.__main__", "letsfly.mcp.server", "letsfly.cli.run", "letsfly.cli.text",
            "letsfly.cli.args", "letsfly.cli.audit"]]
-PLUMBING = ["letsfly.links", "letsfly.mcp.protocol", "letsfly.cli.progress", "letsfly.cli.shared"]
+PLUMBING = ["letsfly.links", "letsfly.mcp.protocol", "letsfly.mcp.check", "letsfly.cli.progress", "letsfly.cli.shared"]
 REPLY = 3
 
 
@@ -25,6 +28,13 @@ def modules():
                 dotted = os.path.relpath(os.path.join(folder, name), ROOT)[:-3].replace(os.sep, ".")
                 found["letsfly." + dotted.removesuffix(".__init__")] = os.path.join(folder, name)
     return found
+
+
+def scripts():
+    """{path in the repo: path} of every Python file outside the package that tests/run.sh copies, without the ._ files
+    the tar of macOS adds."""
+    return {os.path.relpath(os.path.join(folder, name), HERE): os.path.join(folder, name)
+            for folder, _, files in os.walk(HERE) for name in files if name.endswith(".py") and not name.startswith("._")}
 
 
 def tree(path):
@@ -139,3 +149,23 @@ class Layers(unittest.TestCase):
                         and (owner := module_of(node.value)) in roots):
                     crossing.append(f"{name} uses {owner}.{node.attr}")
         self.assertEqual(sorted(set(crossing)), [])
+
+    def test_a_source_domain_is_named_only_in_its_module(self):
+        with open(os.path.join(HERE, "bin", "flights"), encoding="utf-8") as f:
+            hosts = re.search(r"^ALLOW=(\S+)$", f.read(), re.M).group(1).split(",")
+        for host in hosts:
+            # api.example.com and example.com are example.com; api.example.com.ar is example.com.ar
+            domain = re.search(r"[^.]+\.((com|co|net|org)\.)?[^.]+$", host).group()
+            naming = set()
+            for name, path in modules().items():
+                with open(path, encoding="utf-8") as f:
+                    if domain in f.read().lower():
+                        # A source can be a package, letsfly.sources.google: its modules count as one
+                        naming.add(".".join(name.split(".")[:3]))
+            self.assertEqual([name for name in sorted(naming) if not name.startswith("letsfly.sources.")], [], domain)
+            self.assertEqual(len(naming), 1, f"{domain} is named in {sorted(naming)}")
+
+    def test_every_module_opens_with_its_job(self):
+        known = modules() | scripts()
+        self.assertTrue({"letsfly.tools", "bin/release.py", "docker/proxy.py", "datasets/airports.py", "test_layers.py"} <= set(known))
+        self.assertEqual(sorted(name for name, path in known.items() if not ast.get_docstring(tree(path))), [])
